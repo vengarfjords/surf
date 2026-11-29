@@ -8,6 +8,71 @@
  * explicit and avoids a second time convention drifting.
  */
 export const MAX_WAVES = 128;
+// Breaker column layout (breaker.js imports these).
+export const BREAKER_SLOTS = 6;
+export const BREAKER_COLUMNS = 256;
+
+/**
+ * Shared GLSL: the bathymetry/phase-delay lookup and the mega wave train.
+ * Used by the water vertex shader and the breaker column pass, so both read
+ * the field the same way. Needs uPhaseField, uPhaseFieldSize, uBathyExtent,
+ * uFocusCenter, uMegaA and uMegaB declared before it.
+ */
+export const waveFunctionsGLSL = /* glsl */ `
+// Manual bilinear over the float depth/phase-delay field, mirroring the
+// CPU's sampleField() texel for texel (float textures are not filterable
+// everywhere, and this keeps the two sides bit-for-bit comparable).
+vec2 phaseFieldSample(vec2 world) {
+  float n = uPhaseFieldSize;
+  vec2 g = (world / uBathyExtent + 0.5) * n - 0.5;
+  g = clamp(g, vec2(0.0), vec2(n - 1.001));
+  vec2 g0 = floor(g);
+  vec2 f = g - g0;
+  ivec2 i0 = ivec2(g0);
+  vec2 a = texelFetch(uPhaseField, i0, 0).rg;
+  vec2 b = texelFetch(uPhaseField, i0 + ivec2(1, 0), 0).rg;
+  vec2 c = texelFetch(uPhaseField, i0 + ivec2(0, 1), 0).rg;
+  vec2 d = texelFetch(uPhaseField, i0 + ivec2(1, 1), 0).rg;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Mega wave train (WaveField.megaAt): sech^2 crests megaA.z apart, the
+// nearest at megaA.x along the travel direction from the reef origin.
+// megaA = (crest position mod L, crest index, L, height),
+// megaB = (front width, back width, variation, lateral modulation).
+// Returns (height, slope along travel, signed distance ahead of the
+// nearest crest, that crest's height).
+vec4 megaAt(vec2 p, vec2 dir) {
+  vec2 o = p - uFocusCenter;
+  float s = dot(o, dir);
+  float c = -o.x * dir.y + o.y * dir.x;
+  float L = uMegaA.z;
+  float d = s - uMegaA.x;
+  float n0 = floor(d / L);
+  float h = 0.0;
+  float ds = 0.0;
+  float best = 1e9;
+  float bestH = 0.0;
+  for (int k = -1; k <= 2; k++) {
+    float n = n0 + float(k);
+    float xi = d - n * L;
+    float lam = xi > 0.0 ? uMegaB.x : uMegaB.y;
+    float g = n - uMegaA.y;
+    float Hn = uMegaA.w * (1.0 + uMegaB.z * (0.5 + 0.5 * sin(g * 2.39996 + 0.7)))
+      * (1.0 + uMegaB.w * sin(c / 700.0 + g * 1.3));
+    float a = min(20.0, abs(xi) / lam);
+    float ch = cosh(a);
+    float sech2 = 1.0 / (ch * ch);
+    h += Hn * sech2;
+    ds -= 2.0 * Hn * sech2 * tanh(a) * sign(xi) / lam;
+    if (abs(xi) < abs(best)) {
+      best = xi;
+      bestH = Hn;
+    }
+  }
+  return vec4(h, ds, best, bestH);
+}
+`;
 
 export function waterVertexShader(maxWaves = MAX_WAVES) {
   return /* glsl */ `
@@ -83,6 +148,17 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     varying float vXi;
     varying float vSolverFoam;
     varying float vFoamField;
+    // Breaker lip sheet (src/water/breaker.js): mask, glow, foam, side; and
+    // coordinates along the crest and along the sheet in metres. The sea
+    // surface itself leaves them at zero.
+    varying vec4 vLip;
+    varying vec2 vLipUV;
+    // Under a breaker's curl: how much of the sky it hides (x) and how
+    // clean the face below a pitching lip stays (y).
+    varying vec2 vTube;
+    uniform sampler2D uBrkCols;
+    uniform vec4 uBrkWindow;
+    uniform float uBrkOn;
 
     vec2 simSample(vec2 world) {
       vec2 uv = (world - uSimCenter) / uSimExtent + 0.5;
@@ -90,59 +166,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       return texture2D(uSimState, uv).rg;
     }
 
-    // Manual bilinear over the float depth/phase-delay field, mirroring the
-    // CPU's sampleField() texel for texel (float textures are not filterable
-    // everywhere, and this keeps the two sides bit-for-bit comparable).
-    vec2 phaseFieldSample(vec2 world) {
-      float n = uPhaseFieldSize;
-      vec2 g = (world / uBathyExtent + 0.5) * n - 0.5;
-      g = clamp(g, vec2(0.0), vec2(n - 1.001));
-      vec2 g0 = floor(g);
-      vec2 f = g - g0;
-      ivec2 i0 = ivec2(g0);
-      vec2 a = texelFetch(uPhaseField, i0, 0).rg;
-      vec2 b = texelFetch(uPhaseField, i0 + ivec2(1, 0), 0).rg;
-      vec2 c = texelFetch(uPhaseField, i0 + ivec2(0, 1), 0).rg;
-      vec2 d = texelFetch(uPhaseField, i0 + ivec2(1, 1), 0).rg;
-      return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-    }
-
-    // Mega wave train (WaveField.megaAt): sech^2 crests megaA.z apart, the
-    // nearest at megaA.x along the travel direction from the reef origin.
-    // megaA = (crest position mod L, crest index, L, height),
-    // megaB = (front width, back width, variation, lateral modulation).
-    // Returns (height, slope along travel, signed distance ahead of the
-    // nearest crest, that crest's height).
-    vec4 megaAt(vec2 p, vec2 dir) {
-      vec2 o = p - uFocusCenter;
-      float s = dot(o, dir);
-      float c = -o.x * dir.y + o.y * dir.x;
-      float L = uMegaA.z;
-      float d = s - uMegaA.x;
-      float n0 = floor(d / L);
-      float h = 0.0;
-      float ds = 0.0;
-      float best = 1e9;
-      float bestH = 0.0;
-      for (int k = -1; k <= 2; k++) {
-        float n = n0 + float(k);
-        float xi = d - n * L;
-        float lam = xi > 0.0 ? uMegaB.x : uMegaB.y;
-        float g = n - uMegaA.y;
-        float Hn = uMegaA.w * (1.0 + uMegaB.z * (0.5 + 0.5 * sin(g * 2.39996 + 0.7)))
-          * (1.0 + uMegaB.w * sin(c / 700.0 + g * 1.3));
-        float a = min(20.0, abs(xi) / lam);
-        float ch = cosh(a);
-        float sech2 = 1.0 / (ch * ch);
-        h += Hn * sech2;
-        ds -= 2.0 * Hn * sech2 * tanh(a) * sign(xi) / lam;
-        if (abs(xi) < abs(best)) {
-          best = xi;
-          bestH = Hn;
-        }
-      }
-      return vec4(h, ds, best, bestH);
-    }
+    ${waveFunctionsGLSL}
 
     void main() {
       vec3 base = vec3(position.x + uCenter.x, 0.0, position.z + uCenter.y);
@@ -384,6 +408,33 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       vShoal = shoal;
       vDepth = depth;
       vPeakCrest = 0.5 + 0.5 * sin(peakArg);
+      vLip = vec4(0.0);
+      vLipUV = vec2(0.0);
+
+      // The breaker columns (breaker.js) over this point: inside a tube the
+      // curl overhead hides most of the sky, and the face under a lip that
+      // is still pitching is green water, not whitewater.
+      vTube = vec2(0.0);
+      if (uBrkOn > 0.5) {
+        vec2 bC = vec2(-peakDir.y, peakDir.x);
+        float cj = (dot(world.xz, bC) - uBrkWindow.x) / uBrkWindow.y;
+        if (cj > -0.5 && cj < ${BREAKER_COLUMNS}.0 - 0.5) {
+          int j = int(cj + 0.5);
+          for (int k = 0; k < ${BREAKER_SLOTS}; k++) {
+            vec4 t0 = texelFetch(uBrkCols, ivec2(j, k * 3), 0);
+            if (t0.w < 0.01) continue;
+            vec4 t1 = texelFetch(uBrkCols, ivec2(j, k * 3 + 1), 0);
+            vec4 t2 = texelFetch(uBrkCols, ivec2(j, k * 3 + 2), 0);
+            float along = dot(world.xz - t0.xz, peakDir);
+            float reachA = t2.x * t0.w;
+            float under = smoothstep(-3.0, 1.0, along) * (1.0 - smoothstep(reachA * 0.85, reachA * 1.05 + 2.0, along));
+            float below = smoothstep(0.5, 3.0, t0.y - world.y);
+            float pitching = smoothstep(0.1, 0.5, t1.w) * (1.0 - smoothstep(1.2, 2.0, t1.w));
+            vTube.x = max(vTube.x, under * below * t0.w * pitching * t2.z);
+            vTube.y = max(vTube.y, under * t0.w * (1.0 - smoothstep(0.9, 1.6, t1.w)));
+          }
+        }
+      }
     }
   `;
 }
