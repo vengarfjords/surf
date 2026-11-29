@@ -734,6 +734,7 @@ function lipVertexShader(rows) {
   return /* glsl */ `
   precision highp float;
   uniform sampler2D uBrkCols;
+  uniform vec4 uBrkWindow; // c0, spacing, nBase, unused
   uniform vec4 uBrkCfg2;   // size, thickness, minHeight, enabled
   uniform float uPeakKx;
   uniform float uPeakKz;
@@ -811,13 +812,19 @@ function lipVertexShader(rows) {
     float m = position.y;
     int slot = int(position.z + 0.5);
     Col c = fetchCol(j, slot);
-    Col cl = fetchCol(j - 1, slot);
-    Col cr = fetchCol(j + 1, slot);
-    // A neighbour whose crest is far off is another crest (or none): fold
-    // the sheet away there so it never spans the gap.
-    float jump = max(abs(dot(c.crest.xz - cl.crest.xz, gS)), abs(dot(c.crest.xz - cr.crest.xz, gS)));
-    jump = max(jump, max(abs(c.crest.y - cl.crest.y), abs(c.crest.y - cr.crest.y)));
-    if (jump > 6.0) c.amp = 0.0;
+    // Most columns have no lip: skip the neighbours for those.
+    Col cl = c;
+    Col cr = c;
+    float jump = 0.0;
+    if (c.amp >= 0.002) {
+      cl = fetchCol(j - 1, slot);
+      cr = fetchCol(j + 1, slot);
+      // A neighbour whose crest is far off is another crest (or none):
+      // fold the sheet away there so it never spans the gap.
+      jump = max(abs(dot(c.crest.xz - cl.crest.xz, gS)), abs(dot(c.crest.xz - cr.crest.xz, gS)));
+      jump = max(jump, max(abs(c.crest.y - cl.crest.y), abs(c.crest.y - cr.crest.y)));
+      if (jump > 6.0) c.amp = 0.0;
+    }
 
     vLip = vec4(0.0);
     vLipUV = vec2(0.0);
@@ -882,7 +889,9 @@ function lipVertexShader(rows) {
     vDistance = length(P.xz - uCenter);
     float arcLen = max(1.0, (c.a + c.b) * 0.5 * c.amp * THETA * pow(throwF, 0.8));
     vLip = vec4(1.0, glow, foam, side);
-    vLipUV = vec2(float(j) * ${BREAKER_SPACING.toFixed(1)}, (side > 0.0 ? tau : 2.0 - tau) * arcLen);
+    // Along the crest in world metres (the window's columns are snapped to
+    // their spacing, so the foam does not slide as the camera moves).
+    vLipUV = vec2(uBrkWindow.x + float(j) * uBrkWindow.y, (side > 0.0 ? tau : 2.0 - tau) * arcLen);
     gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.0);
   }
 `;

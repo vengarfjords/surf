@@ -810,6 +810,19 @@ export class Ocean {
           vec2 detail = detailSlope(vWorld.xz, vDistance, footW);
           float microHeight = detailHeight(vWorld.xz, vDistance);
           vec3 microN = normalize(vec3(n.x + detail.x, n.y, n.z + detail.y));
+          // A lip is smooth, fast water: no wind ripples on it, but long
+          // glassy flow lines running down the sheet from the crest.
+          if (vLip.x > 0.5) {
+            vec3 lc = normalize(vec3(-uPeakKz, 0.0, uPeakKx));
+            vec3 ls = normalize(cross(n, lc));
+            vec2 lu = vLipUV;
+            float t = uTime * 0.7;
+            float h0 = vnoise(vec2(lu.x * 0.8, lu.y * 0.07 - t));
+            float hx = vnoise(vec2(lu.x * 0.8 + 0.25, lu.y * 0.07 - t));
+            float hy = vnoise(vec2(lu.x * 0.8, lu.y * 0.07 - t + 0.25));
+            vec2 g = vec2(hx - h0, hy - h0) * vec2(3.2, 0.6);
+            microN = normalize(n + lc * g.x + ls * g.y);
+          }
           if (microN.y < 0.0) microN = -microN;
 
           float distFilter = smoothstep(900.0, 5200.0, vDistance);
@@ -870,7 +883,7 @@ export class Ocean {
           // ---- breaking and aeration ------------------------------------
           float broken = smoothstep(0.15, 0.7, vBreak);
           // Under a lip that is still pitching the face is green water.
-          broken *= 1.0 - 0.85 * vTube.y;
+          broken *= 1.0 - vTube.y;
           float roller = 1.0 - smoothstep(0.1, 1.3, vFacePhase);
           float aeration = clamp(
             broken * (0.35 + 0.5 * foamNoise) * (0.35 + 0.65 * roller) * uAerationAmount,
@@ -977,6 +990,10 @@ export class Ocean {
           // Wake foam (b) and fresh whitewater (a) from the dolphin. Fresh
           // whitewater is dense and lumpy; as it settles it becomes foam that
           // thins into bubble walls and fragments before it is gone.
+          // The face under a lip that is still pitching is glassy green
+          // water drawn up into the curl: no whitecaps or old foam on it.
+          foam *= 1.0 - 0.9 * vTube.y;
+          aeration *= 1.0 - 0.8 * vTube.y;
           vec2 wake = vDistance < 120.0 && vLip.x < 0.5 ? simFoamAt(p) : vec2(0.0);
           float freshCover = smoothstep(0.1, 0.55, wake.y);
           float foamDensity = max(foam, max(wake.x * 1.05, wake.y * 1.7));
@@ -1170,6 +1187,12 @@ export class Ocean {
             float blocked = lowRefl * inTrough * uTroughShade * (1.0 - foamCover);
             vec3 nextFace = milk * 0.62 * ambient * uSeaLook.y;
             sky = mix(sky, nextFace, blocked);
+            // The inside of a curl mirrors the face across the tube, not
+            // the sky, and sees little of the sky itself.
+            if (vLip.x > 0.0 && vLip.w < 0.0) {
+              sky = mix(sky, nextFace * 0.7, 0.8 * vLip.x);
+              body *= 0.75;
+            }
 
             // ...and what the face mirrors there is the curl's dark green
             // underside, not the sky.
