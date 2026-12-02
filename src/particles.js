@@ -674,6 +674,73 @@ export class ParticleFX {
   }
 
   /**
+   * Spray off a breaker's lip (breaker.js): water torn from the falling
+   * curtain's edge as drops and mist, moving with the lip; when the lip
+   * lands, the splash-up thrown back up out of the trough.
+   */
+  lipSpray(tip) {
+    this.airVelocity();
+    const pitching = tip.stage < 1;
+    const strength = clamp(tip.amp * (0.4 + tip.H / 25), 0, 1.4);
+    if (pitching) {
+      this._mist(
+        tip.x + rand(-1.2, 1.2),
+        tip.y + rand(-0.5, 0.5),
+        tip.z + rand(-1.2, 1.2),
+        tip.vx * rand(0.6, 1.0),
+        tip.vy * 0.3 + rand(-0.5, 1.0),
+        tip.vz * rand(0.6, 1.0),
+        rand(1.0, 2.2) * (0.6 + 0.5 * strength),
+        0.05 + 0.08 * strength
+      );
+      const n = Math.round(3 + 6 * strength);
+      for (let i = 0; i < n; i++) {
+        this._drop(
+          tip.x + rand(-1.5, 1.5),
+          tip.y + rand(-0.6, 0.3),
+          tip.z + rand(-1.5, 1.5),
+          tip.vx * rand(0.85, 1.15) + rand(-1, 1),
+          tip.vy * rand(0.7, 1.0) + rand(-1, 1.5),
+          tip.vz * rand(0.85, 1.15) + rand(-1, 1),
+          tip.y - 30,
+          0
+        );
+      }
+    } else {
+      // The lip has hit the water in front of the face: a plume thrown up
+      // and forward, as tall as a good part of the wave.
+      const up = Math.sqrt(2 * 9.81 * Math.max(1, tip.H * 0.35));
+      for (let m = 0; m < 2; m++) {
+        this._mist(
+          tip.x + rand(-2, 2),
+          tip.y + rand(0, 1.5),
+          tip.z + rand(-2, 2),
+          tip.vx * 0.7 + rand(-1.5, 1.5),
+          up * rand(0.35, 0.8),
+          tip.vz * 0.7 + rand(-1.5, 1.5),
+          rand(2.0, 4.0) * (0.6 + 0.5 * strength),
+          0.06 + 0.1 * strength,
+          rand(2.0, 4.0)
+        );
+      }
+      const n = Math.round(4 + 10 * strength);
+      for (let i = 0; i < n; i++) {
+        this._drop(
+          tip.x + rand(-2, 2),
+          tip.y + rand(0, 1),
+          tip.z + rand(-2, 2),
+          tip.vx * rand(0.4, 0.9) + rand(-2, 2),
+          up * rand(0.4, 1.1),
+          tip.vz * rand(0.4, 0.9) + rand(-2, 2),
+          tip.y - 2,
+          0
+        );
+      }
+    }
+    this.stats.surfSpray += 1;
+  }
+
+  /**
    * Spray torn off crests by the wind, in a cone in front of the camera:
    * a short downwind puff of mist and a scatter of drops.
    */

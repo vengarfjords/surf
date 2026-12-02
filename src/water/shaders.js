@@ -8,6 +8,217 @@
  * explicit and avoids a second time convention drifting.
  */
 export const MAX_WAVES = 128;
+// Breaker column layout (breaker.js imports these).
+export const BREAKER_SLOTS = 6;
+export const BREAKER_COLUMNS = 256;
+// Texture rows per slot: crest, foot and stage, shape, the tube wall's join.
+export const BREAKER_FIELDS = 4;
+// Profile of a lip's arc in units of its two radii: the tip ends at this angle.
+export const BREAKER_THETA = 2.35;
+
+/**
+ * Shared GLSL for the breaker columns (breaker.js): fetching a column, the
+ * lip's shape and the tube's back wall. Used by the lip sheet and by the sea
+ * surface, which stands its face up into that wall, so the two meet exactly.
+ * Mirrored on the CPU by lipShape / tubeWall / tubePush in breaker.js. Needs
+ * uBrkCols, uBrkCfg2 (size, thickness, ...) and uBrkCfg3 (land, join) declared.
+ */
+export const breakerShapeGLSL = /* glsl */ `
+const float BRK_THETA = ${BREAKER_THETA.toFixed(4)};
+
+// join: where the tube's back wall meets the face (x along travel and y up
+// from the crest) and the face's slope dy/dx there.
+struct BrkCol { vec3 crest; float amp; vec3 foot; float stage; float a; float b; float plunge; float H; vec3 join; };
+
+BrkCol brkFetch(int j, int slot) {
+  j = clamp(j, 0, ${BREAKER_COLUMNS - 1});
+  int r = slot * ${BREAKER_FIELDS};
+  vec4 t0 = texelFetch(uBrkCols, ivec2(j, r), 0);
+  vec4 t1 = texelFetch(uBrkCols, ivec2(j, r + 1), 0);
+  vec4 t2 = texelFetch(uBrkCols, ivec2(j, r + 2), 0);
+  vec4 t3 = texelFetch(uBrkCols, ivec2(j, r + 3), 0);
+  BrkCol c;
+  c.crest = t0.xyz; c.amp = t0.w; c.foot = t1.xyz; c.stage = t1.w;
+  c.a = t2.x; c.b = t2.y; c.plunge = t2.z; c.H = t2.w;
+  c.join = t3.xyz;
+  return c;
+}
+
+// The lip now: radii a (forward) and b (down), root thickness t0, how far
+// along the arc the tip has got (tipA) and the throw fraction.
+struct BrkShape { float a; float b; float t0; float tipA; float throwF; };
+
+BrkShape brkShape(BrkCol c) {
+  BrkShape s;
+  s.throwF = clamp(c.stage, 0.0, 1.0);
+  float collapse = clamp(c.stage - 1.0, 0.0, 1.5);
+  s.tipA = BRK_THETA * pow(s.throwF, 0.8);
+  s.a = max(0.01, c.a * c.amp * (1.0 - 0.3 * collapse));
+  s.b = max(0.01, c.b * c.amp);
+  s.t0 = c.H * uBrkCfg2.y * c.amp * (1.0 + 1.2 * collapse);
+  return s;
+}
+
+// A point of the sheet in the travel/up plane, relative to the crest: angle
+// al along the arc, side +1 the outside of the curl, -1 the inside; nOut is
+// the outward normal of that side.
+vec2 brkSheet(BrkShape s, float al, float side, out vec2 nOut) {
+  float tau = s.tipA > 1e-4 ? al / s.tipA : 0.0;
+  vec2 J = vec2(s.a * sin(al), -s.b * (1.0 - cos(al)) - 0.5 * s.t0);
+  vec2 N = normalize(vec2(sin(al) / s.a, cos(al) / s.b));
+  float t = s.t0 * (1.0 - 0.65 * tau) * sqrt(max(0.0, 1.0 - pow(tau, 6.0)));
+  // A lip barely thrown is a short, thick roll, not a blade.
+  t = max(t, s.t0 * 0.6 * (1.0 - s.throwF));
+  nOut = N * side;
+  return J + N * (0.5 * t * side);
+}
+
+// The tube's back wall: the face under the lip stood up and bent so the
+// curl's ceiling runs on into it. From Q on the ceiling (where the wall
+// starts, level there) a quarter circle of radius r turns down to V, and a
+// cubic leaves V straight down and leans out into the face at the join J,
+// along the face's slope. The face from xS to J is laid along this wall,
+// evenly by its length, so the mesh has vertices all round the bend.
+struct BrkWall { vec2 Q; float r; vec2 V; vec2 J; vec2 tJ; float steep; float xS; float split; float ph0; };
+
+BrkWall brkWall(BrkCol c, BrkShape s) {
+  BrkWall w;
+  vec2 nq;
+  float aq = min(0.3047, 0.5 * s.tipA);
+  // A quarter of the way into the sheet from its inside: the wall leaves
+  // the ceiling at a slant, which draws a clean line where the two meet
+  // instead of two nearly parallel surfaces shimmering through each other.
+  vec2 Qin = brkSheet(s, aq, -1.0, nq);
+  vec2 Q = mix(Qin, brkSheet(s, aq, 1.0, nq), 0.25) + vec2(0.0, 0.15);
+  w.Q = Q;
+  w.r = min(0.7 * max(0.0, Q.x), 0.2 * c.H * c.amp);
+  // Where the circle comes out of the ceiling: up to there its shading
+  // normal stays the ceiling's, so the line where they meet does not show.
+  w.ph0 = acos(clamp(1.0 - (Q.y - Qin.y) / max(0.01, w.r), 0.0, 1.0));
+  w.V = Q - vec2(w.r);
+  w.J = vec2(c.join.x, min(c.join.y, w.V.y - 0.5));
+  w.tJ = normalize(vec2(1.0, min(-0.2, c.join.z)));
+  // The face stands up as the lip throws, and lies down again as the tube
+  // collapses.
+  w.steep = c.amp * smoothstep(0.1, 0.7, c.stage) * (1.0 - smoothstep(1.3, 2.2, c.stage))
+    * mix(0.3, 1.0, c.plunge);
+  w.xS = 0.3 * Q.x;
+  // The bend gets twice its share of the face's vertices: it is the tight
+  // part, and the mesh far from the camera is coarse.
+  float lc = 1.5708 * w.r;
+  float lh = 1.15 * length(w.J - w.V);
+  w.split = min(0.5, 2.0 * lc / max(1e-3, lc + lh));
+  return w;
+}
+
+// The wall at u (0 at Q, 1 at J) and its tangent, pointing down the wall.
+vec2 brkWallAt(BrkWall w, float u, out vec2 tang) {
+  if (u < w.split) {
+    float ph = u / max(1e-4, w.split) * 1.5708;
+    float phN = max(0.0, ph - w.ph0) / max(0.05, 1.5708 - w.ph0) * 1.5708;
+    tang = vec2(-cos(phN), -sin(phN));
+    return w.Q + w.r * vec2(-sin(ph), cos(ph) - 1.0);
+  }
+  float t = (u - w.split) / max(1e-4, 1.0 - w.split);
+  float L = length(w.J - w.V);
+  vec2 m0 = vec2(0.0, -1.6 * L);
+  vec2 m1 = w.tJ * L;
+  float t2 = t * t;
+  float t3 = t2 * t;
+  vec2 d = (6.0 * t2 - 6.0 * t) * w.V + (3.0 * t2 - 4.0 * t + 1.0) * m0
+    + (6.0 * t - 6.0 * t2) * w.J + (3.0 * t2 - 2.0 * t) * m1;
+  tang = length(d) > 1e-5 ? normalize(d) : vec2(0.0, -1.0);
+  return (2.0 * t3 - 3.0 * t2 + 1.0) * w.V + (t3 - 2.0 * t2 + t) * m0
+    + (3.0 * t2 - 2.0 * t3) * w.J + (t3 - t2) * m1;
+}
+
+// A face point (x along travel, y up, from the crest) moved onto the wall
+// (and the face above the wall's start into the lip's root).
+// Returns the new point in xy and, in zw, the wall's normal there (zero
+// where the face is left as it is); weight is how far it moved over.
+vec4 brkPush(BrkWall w, float x, float y, out float weight) {
+  weight = 0.0;
+  if (w.steep <= 0.0 || x <= 0.0 || x >= w.J.x) return vec4(x, y, 0.0, 0.0);
+  vec2 tang;
+  vec2 p;
+  float u = 0.0;
+  if (x < w.xS) {
+    // From the crest to Q, inside the lip's root where it is never seen:
+    // the face's top, laid on a line so its neighbours on the wall stay
+    // its neighbours.
+    p = w.Q * (x / w.xS);
+    tang = normalize(w.Q);
+  } else {
+    u = (x - w.xS) / max(1e-3, w.J.x - w.xS);
+    p = brkWallAt(w, u, tang);
+  }
+  // The last bit hands back to the face itself (its own small waves).
+  weight = w.steep * (1.0 - smoothstep(0.9, 1.0, u));
+  return vec4(mix(vec2(x, y), p, weight), -tang.y, tang.x);
+}
+`;
+
+/**
+ * Shared GLSL: the bathymetry/phase-delay lookup and the mega wave train.
+ * Used by the water vertex shader and the breaker column pass, so both read
+ * the field the same way. Needs uPhaseField, uPhaseFieldSize, uBathyExtent,
+ * uFocusCenter, uMegaA and uMegaB declared before it.
+ */
+export const waveFunctionsGLSL = /* glsl */ `
+// Manual bilinear over the float depth/phase-delay field, mirroring the
+// CPU's sampleField() texel for texel (float textures are not filterable
+// everywhere, and this keeps the two sides bit-for-bit comparable).
+vec2 phaseFieldSample(vec2 world) {
+  float n = uPhaseFieldSize;
+  vec2 g = (world / uBathyExtent + 0.5) * n - 0.5;
+  g = clamp(g, vec2(0.0), vec2(n - 1.001));
+  vec2 g0 = floor(g);
+  vec2 f = g - g0;
+  ivec2 i0 = ivec2(g0);
+  vec2 a = texelFetch(uPhaseField, i0, 0).rg;
+  vec2 b = texelFetch(uPhaseField, i0 + ivec2(1, 0), 0).rg;
+  vec2 c = texelFetch(uPhaseField, i0 + ivec2(0, 1), 0).rg;
+  vec2 d = texelFetch(uPhaseField, i0 + ivec2(1, 1), 0).rg;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Mega wave train (WaveField.megaAt): sech^2 crests megaA.z apart, the
+// nearest at megaA.x along the travel direction from the reef origin.
+// megaA = (crest position mod L, crest index, L, height),
+// megaB = (front width, back width, variation, lateral modulation).
+// Returns (height, slope along travel, signed distance ahead of the
+// nearest crest, that crest's height).
+vec4 megaAt(vec2 p, vec2 dir) {
+  vec2 o = p - uFocusCenter;
+  float s = dot(o, dir);
+  float c = -o.x * dir.y + o.y * dir.x;
+  float L = uMegaA.z;
+  float d = s - uMegaA.x;
+  float n0 = floor(d / L);
+  float h = 0.0;
+  float ds = 0.0;
+  float best = 1e9;
+  float bestH = 0.0;
+  for (int k = -1; k <= 2; k++) {
+    float n = n0 + float(k);
+    float xi = d - n * L;
+    float lam = xi > 0.0 ? uMegaB.x : uMegaB.y;
+    float g = n - uMegaA.y;
+    float Hn = uMegaA.w * (1.0 + uMegaB.z * (0.5 + 0.5 * sin(g * 2.39996 + 0.7)))
+      * (1.0 + uMegaB.w * sin(c / 700.0 + g * 1.3));
+    float a = min(20.0, abs(xi) / lam);
+    float ch = cosh(a);
+    float sech2 = 1.0 / (ch * ch);
+    h += Hn * sech2;
+    ds -= 2.0 * Hn * sech2 * tanh(a) * sign(xi) / lam;
+    if (abs(xi) < abs(best)) {
+      best = xi;
+      bestH = Hn;
+    }
+  }
+  return vec4(h, ds, best, bestH);
+}
+`;
 
 export function waterVertexShader(maxWaves = MAX_WAVES) {
   return /* glsl */ `
@@ -83,6 +294,19 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     varying float vXi;
     varying float vSolverFoam;
     varying float vFoamField;
+    // Breaker lip sheet (src/water/breaker.js): mask, glow, foam, side; and
+    // coordinates along the crest and along the sheet in metres. The sea
+    // surface itself leaves them at zero.
+    varying vec4 vLip;
+    varying vec2 vLipUV;
+    // Under a breaker's curl: how much of the sky it hides (x) and how
+    // clean the face below a pitching lip stays (y).
+    varying vec2 vTube;
+    uniform sampler2D uBrkCols;
+    uniform vec4 uBrkWindow;
+    uniform vec4 uBrkCfg2;
+    uniform vec4 uBrkCfg3;
+    uniform float uBrkOn;
 
     vec2 simSample(vec2 world) {
       vec2 uv = (world - uSimCenter) / uSimExtent + 0.5;
@@ -90,59 +314,8 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       return texture2D(uSimState, uv).rg;
     }
 
-    // Manual bilinear over the float depth/phase-delay field, mirroring the
-    // CPU's sampleField() texel for texel (float textures are not filterable
-    // everywhere, and this keeps the two sides bit-for-bit comparable).
-    vec2 phaseFieldSample(vec2 world) {
-      float n = uPhaseFieldSize;
-      vec2 g = (world / uBathyExtent + 0.5) * n - 0.5;
-      g = clamp(g, vec2(0.0), vec2(n - 1.001));
-      vec2 g0 = floor(g);
-      vec2 f = g - g0;
-      ivec2 i0 = ivec2(g0);
-      vec2 a = texelFetch(uPhaseField, i0, 0).rg;
-      vec2 b = texelFetch(uPhaseField, i0 + ivec2(1, 0), 0).rg;
-      vec2 c = texelFetch(uPhaseField, i0 + ivec2(0, 1), 0).rg;
-      vec2 d = texelFetch(uPhaseField, i0 + ivec2(1, 1), 0).rg;
-      return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-    }
-
-    // Mega wave train (WaveField.megaAt): sech^2 crests megaA.z apart, the
-    // nearest at megaA.x along the travel direction from the reef origin.
-    // megaA = (crest position mod L, crest index, L, height),
-    // megaB = (front width, back width, variation, lateral modulation).
-    // Returns (height, slope along travel, signed distance ahead of the
-    // nearest crest, that crest's height).
-    vec4 megaAt(vec2 p, vec2 dir) {
-      vec2 o = p - uFocusCenter;
-      float s = dot(o, dir);
-      float c = -o.x * dir.y + o.y * dir.x;
-      float L = uMegaA.z;
-      float d = s - uMegaA.x;
-      float n0 = floor(d / L);
-      float h = 0.0;
-      float ds = 0.0;
-      float best = 1e9;
-      float bestH = 0.0;
-      for (int k = -1; k <= 2; k++) {
-        float n = n0 + float(k);
-        float xi = d - n * L;
-        float lam = xi > 0.0 ? uMegaB.x : uMegaB.y;
-        float g = n - uMegaA.y;
-        float Hn = uMegaA.w * (1.0 + uMegaB.z * (0.5 + 0.5 * sin(g * 2.39996 + 0.7)))
-          * (1.0 + uMegaB.w * sin(c / 700.0 + g * 1.3));
-        float a = min(20.0, abs(xi) / lam);
-        float ch = cosh(a);
-        float sech2 = 1.0 / (ch * ch);
-        h += Hn * sech2;
-        ds -= 2.0 * Hn * sech2 * tanh(a) * sign(xi) / lam;
-        if (abs(xi) < abs(best)) {
-          best = xi;
-          bestH = Hn;
-        }
-      }
-      return vec4(h, ds, best, bestH);
-    }
+    ${waveFunctionsGLSL}
+    ${breakerShapeGLSL}
 
     void main() {
       vec3 base = vec3(position.x + uCenter.x, 0.0, position.z + uCenter.y);
@@ -353,6 +526,55 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       if (n.y < 0.0) n = -n;
       n = normalize(mix(n, solverNormal, solverMask * 0.86));
 
+      // Under a pitching lip the face stands up into the tube's back wall
+      // (brkWall): laid onto it, blended between the two nearest breaker
+      // columns, its normal turned with it. The lip's ceiling runs on into
+      // this wall, so lip and face are one surface of water.
+      if (uBrkOn > 0.5) {
+        vec2 bC = vec2(-peakDir.y, peakDir.x);
+        float cjf = (dot(world.xz, bC) - uBrkWindow.x) / uBrkWindow.y;
+        if (cjf > 0.0 && cjf < ${BREAKER_COLUMNS - 1}.0) {
+          int j0 = int(cjf);
+          float fj = cjf - float(j0);
+          // Offset along travel, up, wall normal (along, up), weight.
+          vec3 dOff = vec3(0.0);
+          vec2 dN = vec2(0.0);
+          float wSum = 0.0;
+          for (int side = 0; side < 2; side++) {
+            int j = j0 + side;
+            float cw = side == 0 ? 1.0 - fj : fj;
+            for (int k = 0; k < ${BREAKER_SLOTS}; k++) {
+              vec4 t0 = texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS}), 0);
+              if (t0.w < 0.002) continue;
+              float along = dot(world.xz - t0.xz, peakDir);
+              // Only the face between this crest and its join is moved.
+              if (along <= 0.0 || along >= texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS} + 3), 0).x) continue;
+              BrkCol c = brkFetch(j, k);
+              BrkWall bw = brkWall(c, brkShape(c));
+              float wt;
+              vec4 pr = brkPush(bw, along, world.y - c.crest.y, wt);
+              if (wt <= 0.0) continue;
+              dOff += cw * vec3(pr.x - along, pr.y - (world.y - c.crest.y), 0.0);
+              dN += cw * wt * pr.zw;
+              wSum += cw * wt;
+              break;
+            }
+          }
+          if (wSum > 1e-4) {
+            world.xz += peakDir * dOff.x;
+            world.y += dOff.y;
+            h += dOff.y;
+            swellOnlyH += dOff.y;
+            vec3 S3 = vec3(peakDir.x, 0.0, peakDir.y);
+            vec3 C3 = vec3(bC.x, 0.0, bC.y);
+            float lc = clamp(dot(n, C3), -0.95, 0.95);
+            vec2 n2 = normalize(dN);
+            vec3 nw = normalize(C3 * lc + (S3 * n2.x + vec3(0.0, n2.y, 0.0)) * sqrt(1.0 - lc * lc));
+            n = normalize(mix(n, nw, clamp(wSum, 0.0, 1.0)));
+          }
+        }
+      }
+
       vec4 mv = viewMatrix * vec4(world, 1.0);
       gl_Position = projectionMatrix * mv;
 
@@ -384,6 +606,33 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       vShoal = shoal;
       vDepth = depth;
       vPeakCrest = 0.5 + 0.5 * sin(peakArg);
+      vLip = vec4(0.0);
+      vLipUV = vec2(0.0);
+
+      // The breaker columns (breaker.js) over this point: inside a tube the
+      // curl overhead hides most of the sky, and the face under a lip that
+      // is still pitching is green water, not whitewater.
+      vTube = vec2(0.0);
+      if (uBrkOn > 0.5) {
+        vec2 bC = vec2(-peakDir.y, peakDir.x);
+        float cj = (dot(world.xz, bC) - uBrkWindow.x) / uBrkWindow.y;
+        if (cj > -0.5 && cj < ${BREAKER_COLUMNS}.0 - 0.5) {
+          int j = int(cj + 0.5);
+          for (int k = 0; k < ${BREAKER_SLOTS}; k++) {
+            vec4 t0 = texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS}), 0);
+            if (t0.w < 0.01) continue;
+            vec4 t1 = texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS} + 1), 0);
+            vec4 t2 = texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS} + 2), 0);
+            float along = dot(world.xz - t0.xz, peakDir);
+            float reachA = t2.x * t0.w;
+            float under = smoothstep(-8.0, -2.0, along) * (1.0 - smoothstep(reachA * 0.85, reachA * 1.05 + 2.0, along));
+            float below = smoothstep(0.5, 3.0, t0.y - world.y);
+            float pitching = smoothstep(0.1, 0.5, t1.w) * (1.0 - smoothstep(1.2, 2.0, t1.w));
+            vTube.x = max(vTube.x, under * below * t0.w * pitching * t2.z);
+            vTube.y = max(vTube.y, under * t0.w * (1.0 - smoothstep(0.9, 1.6, t1.w)));
+          }
+        }
+      }
     }
   `;
 }

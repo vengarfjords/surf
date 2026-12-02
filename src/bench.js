@@ -345,6 +345,7 @@ export async function runBench(O, api) {
   const groups = (() => {
     const named = [
       ["ocean surface", [ocean.mesh]],
+      ["breaker lips", [ocean.lips.mesh]],
       ["sky", [ocean.sky]],
       ["seabed", [...objectsOf(seabed, 2)]],
       ["corals", [O.reefs.group]],

@@ -6,6 +6,7 @@ import { WaveField } from "./water/field.js";
 import { SurfSolver } from "./water/solver.js";
 import { FoamField } from "./water/foam.js";
 import { makeBathymetry } from "./water/bathymetry.js";
+import { BreakerContact, BreakerLips } from "./water/breaker.js";
 import { MAX_WAVES, probeFragmentShader, waterVertexShader } from "./water/shaders.js";
 import { glslSky } from "./atmosphere.js";
 
@@ -386,6 +387,16 @@ export class Ocean {
     };
     this.scene.add(this.mesh);
 
+    // Plunging lips and tubes: a second sheet of water over breaking crests
+    // (the surface above is a heightfield and cannot overhang).
+    this.lips = new BreakerLips(renderer, this);
+    this.lipContact = new BreakerContact(this.lips.probe);
+    // The same around the camera, so that inside a tube's air pocket it is
+    // not taken to be under water.
+    this.camLipContact = new BreakerContact(this.lips.probe);
+    this._lipSheet = {};
+    this.scene.add(this.lips.mesh);
+
     this.probeTarget = new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.UnsignedByteType,
       format: THREE.RGBAFormat,
@@ -551,6 +562,9 @@ export class Ocean {
         varying float vXi;
         varying float vSolverFoam;
         varying float vFoamField;
+        varying vec4 vLip;
+        varying vec2 vLipUV;
+        varying vec2 vTube;
 
         ${glslNoise}
         ${glslFog}
@@ -724,10 +738,16 @@ export class Ocean {
           return texture2D(uSimState, uv).ba * m * uSimScale;
         }
 
+        // 1 on surfaces that hang nearly vertical: the lip, and the tube's
+        // back wall under it (set in main).
+        float gSoftDown = 0.0;
+
         vec3 skyReflection(vec3 d, float detail) {
           // A ray reflected downward meets the next wave, not the sky: it
-          // sees sea and haze, about the colour of the horizon.
-          float down = smoothstep(0.0, -0.05, d.y);
+          // sees sea and haze, about the colour of the horizon. A curtain
+          // hanging nearly vertical reflects the horizon across its whole
+          // height; a hard switch there drew a line along it.
+          float down = smoothstep(0.08 * gSoftDown, -0.05 - 0.35 * gSoftDown, d.y);
           d.y = abs(d.y);
           vec3 c = skyColor(d, uSunDir, uTime, detail);
           c = mix(c, skyHorizonColor(d, uSunDir) * 0.95, down);
@@ -787,12 +807,33 @@ export class Ocean {
           // Rebuilt per pixel from its interpolated unit vector, so it wraps
           // cleanly through the trough (see vFacePhaseCS in shaders.js).
           float vFacePhase = atan(vFacePhaseCS.y, vFacePhaseCS.x);
+          #ifdef LIP_SURFACE
+          gSoftDown = 1.0;
+          #else
+          gSoftDown = clamp(vTube.y, 0.0, 1.0);
+          #endif
           vec3 n = normalize(vNormalW);
           vec3 view = normalize(uCameraPos - vWorld);
           float footW = length(fwidth(vWorld.xz));
           vec2 detail = detailSlope(vWorld.xz, vDistance, footW);
           float microHeight = detailHeight(vWorld.xz, vDistance);
           vec3 microN = normalize(vec3(n.x + detail.x, n.y, n.z + detail.y));
+          // A lip is smooth, fast water: no wind ripples on it, but long
+          // glassy flow lines running down the sheet from the crest.
+          #ifdef LIP_SURFACE
+          if (vLip.x > 0.0) {
+            vec3 lc = normalize(vec3(-uPeakKz, 0.0, uPeakKx));
+            vec3 ls = normalize(cross(n, lc));
+            vec2 lu = vLipUV;
+            float t = uTime * 0.7;
+            float h0 = vnoise(vec2(lu.x * 0.8, lu.y * 0.07 - t));
+            float hx = vnoise(vec2(lu.x * 0.8 + 0.25, lu.y * 0.07 - t));
+            float hy = vnoise(vec2(lu.x * 0.8, lu.y * 0.07 - t + 0.25));
+            vec2 g = vec2(hx - h0, hy - h0) * vec2(3.2, 0.6);
+            // Toward the tube's back wall the sea's own ripples take over.
+            microN = normalize(mix(microN, normalize(n + lc * g.x + ls * g.y), vLip.x));
+          }
+          #endif
           if (microN.y < 0.0) microN = -microN;
 
           float distFilter = smoothstep(900.0, 5200.0, vDistance);
@@ -852,6 +893,8 @@ export class Ocean {
 
           // ---- breaking and aeration ------------------------------------
           float broken = smoothstep(0.15, 0.7, vBreak);
+          // Under a lip that is still pitching the face is green water.
+          broken *= 1.0 - vTube.y;
           float roller = 1.0 - smoothstep(0.1, 1.3, vFacePhase);
           float aeration = clamp(
             broken * (0.35 + 0.5 * foamNoise) * (0.35 + 0.65 * roller) * uAerationAmount,
@@ -934,13 +977,46 @@ export class Ocean {
           }
           foam = max(foam, streaks * 0.17 * uFoamStreaks);
 
+          // The breaker lip (breaker.js) is its own sheet of water: none of
+          // the sea-surface foam above belongs on it. It carries its own,
+          // laid out along the sheet: torn lines running down the curtain
+          // from the crest, a ragged white tip, and the whole of it once the
+          // tube collapses.
+          float lipSheet = vLip.x;
+          if (lipSheet > 0.0) {
+            foam *= 1.0 - lipSheet;
+            aeration *= 1.0 - lipSheet;
+            vec2 lu = vLipUV;
+            // Lines down the curtain: stretched along the sheet, a metre or
+            // two apart across the crest, drifting down as the lip falls.
+            float lineN = vnoise(vec2(lu.x * 0.55, lu.y * 0.05 - uTime * 0.25) + 3.7);
+            lineN = lineN * 0.65 + vnoise(vec2(lu.x * 1.7, lu.y * 0.12 - uTime * 0.4) + 9.1) * 0.35;
+            float lines = smoothstep(0.55, 0.85, lineN);
+            float blot = fbm2(vec2(lu.x * 0.21, lu.y * 0.16 - uTime * 0.3) + 1.3);
+            float lipFoam = clamp(vLip.z * (0.55 + 0.9 * blot) + lines * 0.45 * (0.3 + vLip.z), 0.0, 1.2);
+            foam = max(foam, lipFoam * lipSheet);
+            aeration = max(aeration, vLip.z * 0.35 * lipSheet);
+          }
+
           // Wake foam (b) and fresh whitewater (a) from the dolphin. Fresh
           // whitewater is dense and lumpy; as it settles it becomes foam that
           // thins into bubble walls and fragments before it is gone.
-          vec2 wake = vDistance < 120.0 ? simFoamAt(p) : vec2(0.0);
+          // The face under a lip that is still pitching is glassy green
+          // water drawn up into the curl: no whitecaps or old foam on it.
+          foam *= 1.0 - 0.9 * vTube.y;
+          aeration *= 1.0 - 0.8 * vTube.y;
+          vec2 wake = vDistance < 120.0 && vLip.x < 0.5 ? simFoamAt(p) : vec2(0.0);
           float freshCover = smoothstep(0.1, 0.55, wake.y);
           float foamDensity = max(foam, max(wake.x * 1.05, wake.y * 1.7));
+          // On the lip the pattern is laid along the sheet, not projected
+          // straight down onto a curtain that hangs nearly vertical.
+          #ifdef LIP_SURFACE
+          vec2 fp = vLip.x >= 0.999 ? foamPattern(vLipUV, foamDensity, vDistance)
+            : vLip.x <= 0.001 ? foamPattern(p, foamDensity, vDistance)
+            : mix(foamPattern(p, foamDensity, vDistance), foamPattern(vLipUV, foamDensity, vDistance), vLip.x);
+          #else
           vec2 fp = foamPattern(p, foamDensity, vDistance);
+          #endif
           float foamCover = fp.x;
           float foamTex = fp.y;
           // Fresh whitewater is not a sheet: it is a heap of churned clots
@@ -987,6 +1063,11 @@ export class Ocean {
           float facing = smoothstep(-0.04, 0.04, dot(view, n));
           float lower = smoothstep(-0.06, 0.06, uCameraPos.y - vWorld.y);
           float localAbove = gl_FrontFacing ? 1.0 : max(facing, lower);
+          #ifdef LIP_SURFACE
+          // Both sides of the lip face air: the outside of the curl and the
+          // inside of the tube.
+          localAbove = 1.0;
+          #endif
           float aboveWeight = mix(clamp(1.0 - uUnderwater, 0.0, 1.0), localAbove, nearSurface);
 
           // ---- above the surface ----------------------------------------
@@ -1027,6 +1108,8 @@ export class Ocean {
             // Diffuse light under the overcast: mostly sky, a little sun.
             float skyLight = 0.62 + 0.38 * microN.y;
             vec3 ambient = mix(SKY_HORIZON_AWAY, SKY_MID, 0.5) * skyLight;
+            // Inside a tube the curl overhead hides most of the sky.
+            ambient *= 1.0 - 0.5 * vTube.x;
 
             float shallowMix = smoothstep(0.9, 14.0, pathDepth);
             vec3 shallow = uTopColor * 0.55 + vec3(0.03, 0.05, 0.02);
@@ -1056,6 +1139,12 @@ export class Ocean {
             // pale green as the body, only brighter, never a neon teal.
             vec3 sssColor = mix(uTopColor * vec3(0.85, 1.05, 0.95), uMilkColor * 1.2, uSeaLook.x * 0.95);
             body += sssColor * sss * 0.42 * (0.7 + 0.3 * microHeight) * mix(1.0, 0.75, uSeaLook.x);
+            // A lip is a sheet of water a metre or two thick, lit through
+            // from the sky behind it: the glowing green curtain of a tube.
+            if (vLip.x > 0.0) {
+              float through = vLip.y * (0.55 + 0.45 * towardSun) * (0.6 + 0.4 * microHeight);
+              body += sssColor * through * 0.55 * vLip.x;
+            }
             // Wave-face legibility from the sun side.
             vec2 sunFlat = normalize(uSunDir.xz);
             float faceSun = clamp(-dot(n.xz, sunFlat) * 2.0, -1.0, 1.0);
@@ -1115,7 +1204,16 @@ export class Ocean {
             float blocked = lowRefl * inTrough * uTroughShade * (1.0 - foamCover);
             vec3 nextFace = milk * 0.62 * ambient * uSeaLook.y;
             sky = mix(sky, nextFace, blocked);
+            // The inside of a curl mirrors the face across the tube, not
+            // the sky, and sees little of the sky itself.
+            if (vLip.x > 0.0 && vLip.w < 0.0) {
+              sky = mix(sky, nextFace * 0.7, 0.8 * vLip.x);
+              body *= 0.75;
+            }
 
+            // ...and what the face mirrors there is the curl's dark green
+            // underside, not the sky.
+            sky = mix(sky, sssColor * 0.5 * ambient, vTube.x * 0.85);
             above = mix(body, sky, fres);
 
             // The hidden sun on the water. Each ripple facet mirrors the
@@ -1226,7 +1324,7 @@ export class Ocean {
           }
 
           float camGap = uCameraPos.y - vWorld.y;
-          float meniscus = exp(-pow(camGap / 0.05, 2.0)) * nearSurface;
+          float meniscus = exp(-pow(camGap / 0.05, 2.0)) * nearSurface * (1.0 - vLip.x);
           vec3 color = mix(below, aboveFog, aboveWeight);
           color = mix(color, vec3(0.92, 0.99, 0.97), meniscus * 0.22);
           foam = foamCover;
@@ -1378,10 +1476,19 @@ export class Ocean {
 
   /** CPU-accessible surface height (spectral outside the surf solver). */
   getWaterHeight(x, z) {
-    const analytic = this.water.sampleHeight(x, z);
-    if (!this.solver.enabled) return analytic;
-    const s = this.solver.sample(x, z, this._solverSample);
-    return s.mask > 0 ? analytic + (s.eta - analytic) * s.mask : analytic;
+    let h = this.water.sampleHeight(x, z);
+    if (this.solver.enabled) {
+      const s = this.solver.sample(x, z, this._solverSample);
+      if (s.mask > 0) h += (s.eta - h) * s.mask;
+    }
+    return this._tubeHeight(x, z, h);
+  }
+
+  /** In front of a tube's stood-up back wall the surface is lower (breaker.js). */
+  _tubeHeight(x, z, h) {
+    if (this.lipContact.active) h = this.lipContact.heightAt(x, z, h);
+    if (this.camLipContact.active) h = this.camLipContact.heightAt(x, z, h);
+    return h;
   }
 
   /** Surface-only sample, blended with the surf-zone solver. */
@@ -1476,6 +1583,23 @@ export class Ocean {
   sampleWaterBatch(positions, out, stride = 3, forForces = false) {
     const count = positions.length / stride;
     this.water.sampleBatch(positions, out, stride, count, forForces);
+    if (this.lipContact.active) {
+      // The tube's air pocket in front of its back wall is dry.
+      const rhoG = 1025 * 9.81;
+      for (let i = 0; i < count; i++) {
+        const p = i * stride;
+        const h0 = out.height[i];
+        const h = this.lipContact.heightAt(positions[p], positions[p + 2], h0);
+        if (h < h0) {
+          // The wave's own pressure field was for a point that deep under
+          // the face; near the wall's surface only a little of it is left.
+          const dyn = (out.dynamicPressure[i] - rhoG * h0) * clamp(1 - (h0 - h) / 3, 0, 1);
+          out.height[i] = h;
+          out.dynamicPressure[i] = rhoG * h + dyn;
+        }
+      }
+      this._applyLip(positions, out, stride, count);
+    }
     if (!this.solver.enabled) {
       if (this.foamField.enabled) {
         for (let i = 0; i < count; i++) {
@@ -1524,6 +1648,30 @@ export class Ocean {
     return out;
   }
 
+  /**
+   * Points inside a breaker's falling lip are in water too: a free jet, so
+   * at air pressure (just wet, no buoyancy head), moving with the jet and
+   * full of air. This is what hits a dolphin when the tube closes on it.
+   */
+  _applyLip(positions, out, stride, count) {
+    const g = 9.81;
+    for (let i = 0; i < count; i++) {
+      const p = i * stride;
+      const y = positions[p + 1];
+      const sh = this.lipContact.sheetAt(positions[p], y, positions[p + 2], this._lipSheet);
+      if (!sh.inside) continue;
+      // Under the face already: the sea there wins.
+      if (out.height[i] - y > 0.15) continue;
+      const h = y + 0.08 + Math.min(0.06, sh.depth);
+      out.height[i] = h;
+      out.dynamicPressure[i] = 1025 * g * h;
+      out.velocityX[i] = sh.vx;
+      out.velocityY[i] = sh.vy;
+      out.velocityZ[i] = sh.vz;
+      out.aeration[i] = Math.max(out.aeration[i], 0.25 + 0.45 * sh.foam);
+    }
+  }
+
   addSurfaceContact(x, z, force, radius = 0.85) {
     this.sim.addSplat(x, z, clamp(force, -0.8, 0.8), radius);
   }
@@ -1561,6 +1709,13 @@ export class Ocean {
     const camSurf = this.water.sampleSurface(camera.position.x, camera.position.z, this._surfaceSample);
     const bodySurf = this.water.sampleSurface(playerPos.x, playerPos.z, this._bodySample);
     const bodyNear = Math.abs(playerPos.y - bodySurf.height) < 1.3;
+    // The lip of the wave the dolphin is on, once a frame, for its hull.
+    if (bodySurf.breakMask > 0.01 && this.lips.enabled) this.lipContact.track(playerPos.x, playerPos.z);
+    else this.lipContact.active = false;
+    const camNearBody = Math.hypot(camera.position.x - playerPos.x, camera.position.z - playerPos.z) < 4;
+    if (camSurf.breakMask > 0.01 && this.lips.enabled && !camNearBody) {
+      this.camLipContact.track(camera.position.x, camera.position.z);
+    } else this.camLipContact.active = false;
     u.uBodyPos.value.set(playerPos.x, bodySurf.height, playerPos.z);
     u.uBodyActive.value = bodyNear ? 1 : 0;
     u.uBodySpeed.value = context.dolphinSpeed || 0;
@@ -1579,6 +1734,7 @@ export class Ocean {
     const waveStart = performance.now();
     this.updateWaveUniforms();
     this.water.lastUniformMs = performance.now() - waveStart;
+    this.lips.update(camera);
     u.uDebugCrest.value = TUNING.debug.crestOverlay ? 1 : 0;
     u.uDebugSlope.value = TUNING.debug.slopeOverlay ? 1 : 0;
     u.uDebugFoam.value = TUNING.debug.foamOverlay ? 1 : 0;

@@ -358,6 +358,23 @@ async function boot() {
     }
   }
 
+  // Spray off pitching lips and the splash-up where they land.
+  let lipSprayAccumulator = 0;
+  function emitLipSpray(dt, underwater) {
+    if (!TUNING.water.surfSpray || underwater > 0.9 || !ocean.lips.enabled) return;
+    const rate = TUNING.water.lipSprayRate ?? 40;
+    lipSprayAccumulator = Math.min(lipSprayAccumulator + dt, 0.2);
+    const period = 1 / Math.max(1, rate);
+    let emitted = 0;
+    while (lipSprayAccumulator >= period && emitted < 6) {
+      lipSprayAccumulator -= period;
+      const tip = ocean.lips.randomLip();
+      if (!tip) break;
+      effects.lipSpray(tip);
+      emitted++;
+    }
+  }
+
   const surfBubbleSample = {};
   const surfBubbleFieldSample = {};
   const surfBubbleForward = new THREE.Vector3();
@@ -517,6 +534,7 @@ async function boot() {
     // seabed, reef and dolphin stand in front of it, so it goes last. The
     // picture is the same either way.
     ocean.mesh.renderOrder = camera.position.y > camWaterY ? -1 : 1;
+    ocean.lips.mesh.renderOrder = ocean.mesh.renderOrder - 1;
     const waterFade = smoothstep(0, 31, camDepth);
     fogColor.copy(fogShallow).lerp(fogDeep, waterFade);
     fogColor.lerp(fogAbove, 1 - camState.underwater);
@@ -595,6 +613,7 @@ async function boot() {
     }
     const effectsStart = performance.now();
     emitSurfSpray(dt, camState.underwater);
+    emitLipSpray(dt, camState.underwater);
     emitSurfBubbles(dt, camState.underwater);
     effects.update(dt, camera, fogColor, fogDensity, current);
     effects.updateBodyShed(dt, dolphin);

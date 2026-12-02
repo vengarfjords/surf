@@ -524,6 +524,29 @@ export const TUNING = {
     breakerJet: 0.65,
     breakerLip: 0.12,
     faceSkew: 0.9,
+    // Plunging lips and tubes (water/breaker.js): a curling sheet thrown
+    // from crests that have just become too tall for the water under them.
+    // A crest starts to break at unbroken height / depth = tubeOnset; the
+    // lip takes tubeThrowTime free-fall times (crest to trough) to land,
+    // then collapses. Steep beds (Iribarren number from tubePlungeLow to
+    // tubePlungeHigh) throw a full tube, gentle ones a short spilling roll.
+    // tubeSize scales the curl, tubeThickness is the sheet's thickness at
+    // its root as a fraction of the wave height, tubeLand how far down the
+    // face (0 crest, 1 trough) the lip lands, and waves under
+    // tubeMinHeight metres throw no lip.
+    tubes: true,
+    tubeOnset: 0.62,
+    tubeThrowTime: 1.0,
+    tubePlungeLow: 0.25,
+    tubePlungeHigh: 0.6,
+    tubeSize: 1.0,
+    tubeThickness: 0.11,
+    tubeLand: 0.6,
+    // How far down the face (as a fraction of its height) the tube's back
+    // wall, the face stood up under the lip, leans out into the face again.
+    tubeJoin: 0.95,
+    tubeMinHeight: 2.5,
+    lipSprayRate: 40,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
     // Local nonlinear shallow-water solver over the surf bank. The domain is
@@ -872,6 +895,15 @@ export const TUNE_CONTROLS = [
   { path: "water.breakerLip", label: "breaker lip", min: 0, max: 0.4, step: 0.01 },
   { path: "water.faceSkew", label: "face steepening", min: 0, max: 0.95, step: 0.01 },
   { path: "water.breakerJet", label: "breaker jet", min: 0, max: 2, step: 0.05 },
+  { path: "water.tubes", label: "tubes (curling lips)", type: "toggle" },
+  { path: "water.tubeOnset", label: "tube onset H/h", min: 0.4, max: 1.2, step: 0.01 },
+  { path: "water.tubeThrowTime", label: "lip throw time", min: 0.4, max: 3, step: 0.05 },
+  { path: "water.tubeSize", label: "tube size", min: 0.3, max: 1.6, step: 0.01 },
+  { path: "water.tubeThickness", label: "lip thickness", min: 0.03, max: 0.3, step: 0.005 },
+  { path: "water.tubeLand", label: "lip lands down the face", min: 0.3, max: 1, step: 0.01 },
+  { path: "water.tubeJoin", label: "tube wall joins the face", min: 0.4, max: 1, step: 0.01 },
+  { path: "water.tubePlungeLow", label: "plunging from (Iribarren)", min: 0, max: 1, step: 0.01 },
+  { path: "water.lipSprayRate", label: "lip spray rate", min: 0, max: 120, step: 1 },
   { path: "water.aerationAmount", label: "aeration", min: 0, max: 1, step: 0.01 },
   { path: "water.foamPersistence", label: "foam persistence", min: 0, max: 1, step: 0.01 },
   { path: "water.solverEnabled", label: "surf-zone solver", type: "toggle" },
