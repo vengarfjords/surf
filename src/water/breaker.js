@@ -2,9 +2,17 @@ import * as THREE from "three";
 import { TUNING } from "../config.js";
 import { clamp, smoothstep } from "../utils.js";
 import { skewPhase } from "./field.js";
-import { BREAKER_COLUMNS, BREAKER_SLOTS, MAX_WAVES, waveFunctionsGLSL } from "./shaders.js";
+import {
+  BREAKER_COLUMNS,
+  BREAKER_FIELDS,
+  BREAKER_SLOTS,
+  BREAKER_THETA,
+  MAX_WAVES,
+  breakerShapeGLSL,
+  waveFunctionsGLSL,
+} from "./shaders.js";
 
-export { BREAKER_COLUMNS, BREAKER_SLOTS };
+export { BREAKER_COLUMNS, BREAKER_SLOTS, BREAKER_THETA };
 
 /**
  * Plunging lips and tubes.
@@ -50,8 +58,8 @@ export { BREAKER_COLUMNS, BREAKER_SLOTS };
 
 export const BREAKER_ROWS = 56;
 
-// Profile of the arc in units of its two radii: the tip ends at angle THETA.
-export const BREAKER_THETA = 2.35;
+// Columns over which a lip grows in from its shoulder (the taper pass).
+const BREAKER_TAPER = 6;
 
 const TAU = Math.PI * 2;
 
@@ -72,7 +80,119 @@ export function breakerConfig() {
     thickness: w.tubeThickness ?? 0.11,
     minHeight: w.tubeMinHeight ?? 2.5,
     land: w.tubeLand ?? 0.6,
+    join: w.tubeJoin ?? 0.95,
   };
+}
+
+/**
+ * The lip of a column now (mirrors brkShape in shaders.js): radii a and b,
+ * root thickness t0, the arc angle the tip has reached and the throw.
+ */
+export function lipShape(col, cfg, out = {}) {
+  out.throwF = clamp(col.stage, 0, 1);
+  const collapse = clamp(col.stage - 1, 0, 1.5);
+  out.tipA = BREAKER_THETA * Math.pow(out.throwF, 0.8);
+  out.a = Math.max(0.01, col.a * col.amp * (1 - 0.3 * collapse));
+  out.b = Math.max(0.01, col.b * col.amp);
+  out.t0 = col.H * cfg.thickness * col.amp * (1 + 1.2 * collapse);
+  return out;
+}
+
+/** A point of the sheet relative to the crest (brkSheet): x along travel, y up. */
+export function lipSheetPoint(s, al, side, out = {}) {
+  const tau = s.tipA > 1e-4 ? al / s.tipA : 0;
+  const jx = s.a * Math.sin(al);
+  const jy = -s.b * (1 - Math.cos(al)) - 0.5 * s.t0;
+  let nx = Math.sin(al) / s.a;
+  let ny = Math.cos(al) / s.b;
+  const nl = Math.hypot(nx, ny) || 1;
+  nx /= nl;
+  ny /= nl;
+  let t = s.t0 * (1 - 0.65 * tau) * Math.sqrt(Math.max(0, 1 - Math.pow(tau, 6)));
+  t = Math.max(t, s.t0 * 0.6 * (1 - s.throwF));
+  out.x = jx + nx * 0.5 * t * side;
+  out.y = jy + ny * 0.5 * t * side;
+  out.nx = nx * side;
+  out.ny = ny * side;
+  return out;
+}
+
+const _q = {};
+const _wp2 = {};
+
+/**
+ * The tube's back wall (mirrors brkWall in shaders.js): from Q on the curl's
+ * ceiling a quarter circle down to V, then a cubic from V, leaving straight
+ * down, to the join J on the face. All relative to the crest.
+ */
+export function tubeWall(col, s, out = {}) {
+  const aq = Math.min(0.3047, 0.5 * s.tipA);
+  const Qi = lipSheetPoint(s, aq, -1, _q);
+  const qix = Qi.x;
+  const qiy = Qi.y;
+  const Qo = lipSheetPoint(s, aq, 1, _q);
+  const Q = { x: mix(qix, Qo.x, 0.25), y: mix(qiy, Qo.y, 0.25) };
+  out.qx = Q.x;
+  out.qy = Q.y + 0.15;
+  out.r = Math.min(0.7 * Math.max(0, Q.x), 0.2 * col.H * col.amp);
+  out.vx = out.qx - out.r;
+  out.vy = out.qy - out.r;
+  out.jx = col.joinX;
+  out.jy = Math.min(col.joinY, out.vy - 0.5);
+  const sl = Math.min(-0.2, col.joinSlope);
+  const tl = Math.hypot(1, sl);
+  out.tjx = 1 / tl;
+  out.tjy = sl / tl;
+  out.steep =
+    col.amp * smoothstep(0.1, 0.7, col.stage) * (1 - smoothstep(1.3, 2.2, col.stage)) * mix(0.3, 1, col.plunge);
+  out.xS = 0.3 * Q.x;
+  const lc = 1.5708 * out.r;
+  const lh = 1.15 * Math.hypot(out.jx - out.vx, out.jy - out.vy);
+  out.split = Math.min(0.5, (2 * lc) / Math.max(1e-3, lc + lh));
+  return out;
+}
+
+/** The wall at u (0 at Q, 1 at the join): its point in out.x, out.y (brkWallAt). */
+export function tubeWallAt(w, u, out) {
+  if (u < w.split) {
+    const ph = (u / Math.max(1e-4, w.split)) * 1.5708;
+    out.x = w.qx - w.r * Math.sin(ph);
+    out.y = w.qy + w.r * (Math.cos(ph) - 1);
+    return out;
+  }
+  const t = (u - w.split) / Math.max(1e-4, 1 - w.split);
+  const L = Math.hypot(w.jx - w.vx, w.jy - w.vy);
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = 3 * t2 - 2 * t3;
+  const h11 = t3 - t2;
+  out.x = h00 * w.vx + h01 * w.jx + h11 * w.tjx * L;
+  out.y = h00 * w.vy + h10 * -1.6 * L + h01 * w.jy + h11 * w.tjy * L;
+  return out;
+}
+
+const _wp = {};
+
+/** A face point (x along, y up, from the crest) moved onto the wall (brkPush). */
+export function tubePush(w, x, y, out) {
+  out.x = x;
+  out.y = y;
+  if (!(w.steep > 0) || x <= 0 || x >= w.jx) return out;
+  let u = 0;
+  let p = _wp;
+  if (x < w.xS) {
+    p.x = w.qx * (x / w.xS);
+    p.y = w.qy * (x / w.xS);
+  } else {
+    u = (x - w.xS) / Math.max(1e-3, w.jx - w.xS);
+    p = tubeWallAt(w, u, _wp);
+  }
+  const k = w.steep * (1 - smoothstep(0.9, 1, u));
+  out.x = mix(x, p.x, k);
+  out.y = mix(y, p.y, k);
+  return out;
 }
 
 /**
@@ -281,6 +401,22 @@ export class BreakerProbe {
     col.D = D;
     const up = faceAt(0.3, _pu);
     const land = faceAt(cfg.land, _pl);
+    // Where the tube's back wall meets the face (the column pass's last row).
+    let lo = 0.15;
+    let hi = 0.85;
+    const yT = -cfg.join * H;
+    for (let it = 0; it < 8; it++) {
+      const mid = 0.5 * (lo + hi);
+      if (faceAt(mid, _pj).y > yT) lo = mid;
+      else hi = mid;
+    }
+    const fj = 0.5 * (lo + hi);
+    const jp = faceAt(fj, _pj);
+    col.joinX = jp.x;
+    col.joinY = jp.y;
+    const ja = faceAt(fj - 0.02, _pja);
+    const jb = faceAt(fj + 0.02, _pjb);
+    col.joinSlope = (jb.y - ja.y) / Math.max(1e-3, jb.x - ja.x);
     // Distance travelled since the crest first passed the threshold, keeping
     // its present unbroken height and rescaling by the shoaling along the way.
     let onsetDist = 0;
@@ -335,6 +471,9 @@ const _foot = {};
 const _pf = {};
 const _pu = {};
 const _pl = {};
+const _pj = {};
+const _pja = {};
+const _pjb = {};
 const _ab = [0, 0];
 
 /**
@@ -373,6 +512,14 @@ export class BreakerContact {
     this.active = false;
     this.lip = {};
     this.sheet = { inside: false, depth: 0, vx: 0, vy: 0, vz: 0, tau: 0, foam: 0 };
+    this.shape = {};
+    this.wall = { steep: 0 };
+    // The pushed face from the crest down to the foot, relative to the
+    // crest: x along travel, y up.
+    this.wallN = 28;
+    this.wallX = new Float32Array(this.wallN + 1);
+    this.wallY = new Float32Array(this.wallN + 1);
+    this._g = {};
   }
 
   track(x, z) {
@@ -392,21 +539,96 @@ export class BreakerContact {
     const n0 = Math.round((arg - Math.PI / 2) / TAU);
     let best = null;
     let bestBehind = Infinity;
+    let bestN = 0;
     for (let n = n0 - 1; n <= n0 + 1; n++) {
       const col = P.column(bx, bz, n, cfg);
       if (!col.valid) continue;
       // How far the crest is behind the point along the travel direction;
-      // the lip reaches at most its forward radius ahead of it.
+      // the lip and the tube's wall reach at most to the face's foot.
       const behind = sPt - (col.cx * Sx + col.cz * Sz);
-      if (behind < -4 || behind > col.a * col.amp + 6) continue;
+      if (behind < -4 || behind > Math.max(col.a * col.amp, col.D) + 6) continue;
       if (behind < bestBehind) {
         bestBehind = behind;
+        bestN = n;
         best = Object.assign(this.lip, col);
       }
     }
     if (!best) return false;
-    this.active = true;
-    return true;
+    const lip = this.lip;
+    // The taper pass on the GPU: a lip grows in over BREAKER_TAPER columns
+    // from a neighbour that has none (or belongs to another crest).
+    const cAlong = lip.cx * Sx + lip.cz * Sz;
+    const cy0 = lip.cy;
+    const span = BREAKER_TAPER * BREAKER_SPACING;
+    let amp = lip.amp;
+    for (const d of [-span, -span / 1.5, -span / 3, span / 3, span / 1.5, span]) {
+      const col = P.column(bx - Sz * d, bz + Sx * d, bestN, cfg);
+      let an = col.valid ? col.amp : 0;
+      if (Math.abs(col.cx * Sx + col.cz * Sz - cAlong) > 6 || Math.abs(col.cy - cy0) > 6) an = 0;
+      amp = Math.min(amp, an + Math.abs(d) / span);
+    }
+    lip.amp = amp;
+    this.active = lip.amp > 0.001;
+    this._buildWall(cfg);
+    return this.active;
+  }
+
+  /** The face of the tracked crest, stood up into the tube's back wall. */
+  _buildWall(cfg) {
+    const lip = this.lip;
+    const P = this.probe;
+    const W = P.wave;
+    const Sx = W.peakDirX;
+    const Sz = W.peakDirZ;
+    const s = lipShape(lip, cfg, this.shape);
+    const w = tubeWall(lip, s, this.wall);
+    this.lateral = -lip.px * Sz + lip.pz * Sx;
+    if (!(w.steep > 0)) return;
+    const f = P.fieldAt(lip.px, lip.pz, this._g);
+    const kEff = W.peakK * f.ratio;
+    const front = (Math.PI - 2 * Math.asin(f.skewS)) / kEff;
+    const bx = lip.px - Sx * lip.s;
+    const bz = lip.pz - Sz * lip.s;
+    for (let i = 0; i <= this.wallN; i++) {
+      const sq = lip.s + front * 0.85 * (i / this.wallN);
+      const g = P.fieldAt(bx + Sx * sq, bz + Sz * sq, this._g);
+      const x = (bx + Sx * sq + g.hx - lip.cx) * Sx + (bz + Sz * sq + g.hz - lip.cz) * Sz;
+      const p = tubePush(w, x, g.h - lip.cy, _wp2);
+      this.wallX[i] = p.x;
+      this.wallY[i] = p.y;
+    }
+  }
+
+  /**
+   * Water height at (x, z) with the tube's wall: in front of the stood-up
+   * face the sea surface is lower than the heightfield says (the air
+   * pocket). h is the heightfield's height there.
+   */
+  heightAt(x, z, h) {
+    if (!this.active || !(this.wall.steep > 0)) return h;
+    const W = this.probe.wave;
+    const Sx = W.peakDirX;
+    const Sz = W.peakDirZ;
+    const lat = -x * Sz + z * Sx;
+    const dl = Math.abs(lat - this.lateral);
+    if (dl > 40) return h;
+    const lip = this.lip;
+    const X = (x - lip.cx) * Sx + (z - lip.cz) * Sz;
+    if (X <= this.wall.vx || X >= this.wall.jx) return h;
+    const wx = this.wallX;
+    const wy = this.wallY;
+    // The last crossing from the crest: the lowest, where the face is.
+    for (let i = this.wallN - 1; i >= 0; i--) {
+      const a = wx[i] - X;
+      const b = wx[i + 1] - X;
+      if (a * b > 0) continue;
+      const t = Math.abs(a - b) > 1e-6 ? a / (a - b) : 0;
+      const y = lip.cy + wy[i] + (wy[i + 1] - wy[i]) * t;
+      // Fade out over the last 15 m across the crest.
+      const k = 1 - smoothstep(25, 40, dl);
+      return Math.min(h, h + (y - h) * k);
+    }
+    return h;
   }
 
   /** Is (x, y, z) inside the lip sheet? Mirrors lipPoint() in the shader. */
@@ -626,8 +848,8 @@ const columnFragmentShader = /* glsl */ `
   void main() {
     int j = int(gl_FragCoord.x);
     int row = int(gl_FragCoord.y);
-    int slot = row / 3;
-    int field = row - slot * 3;
+    int slot = row / ${BREAKER_FIELDS};
+    int field = row - slot * ${BREAKER_FIELDS};
     vec2 S = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
     vec2 C = vec2(-S.y, S.x);
     float n = uBrkWindow.z + float(slot);
@@ -723,7 +945,56 @@ const columnFragmentShader = /* glsl */ `
 
     if (field == 0) gl_FragColor = vec4(crest, amp);
     else if (field == 1) gl_FragColor = vec4(foot, stage);
-    else gl_FragColor = vec4(a, b, plunge, H);
+    else if (field == 2) gl_FragColor = vec4(a, b, plunge, H);
+    else {
+      // Where the tube's back wall meets the face: the face at join * H
+      // below the crest (bisection down the front), and its slope there.
+      float lo = 0.15;
+      float hi = 0.85;
+      float yT = crest.y - uBrkCfg3.y * H;
+      for (int it = 0; it < 8; it++) {
+        float mid = 0.5 * (lo + hi);
+        if (faceAt(B, S, s + front * mid).y > yT) lo = mid; else hi = mid;
+      }
+      float fj = 0.5 * (lo + hi);
+      vec3 jp = faceAt(B, S, s + front * fj);
+      vec3 ja = faceAt(B, S, s + front * (fj - 0.02));
+      vec3 jb = faceAt(B, S, s + front * (fj + 0.02));
+      float slope = (jb.y - ja.y) / max(1e-3, dot(jb.xz - ja.xz, S));
+      gl_FragColor = vec4(dot(jp.xz - crest.xz, S), jp.y - crest.y, slope, 0.0);
+    }
+  }
+`;
+
+// Taper pass: a lip grows in over BREAKER_TAPER columns from a neighbour
+// that has none (or whose crest is another one), so it thins out at its
+// shoulders instead of ending in a cut. Copies everything else.
+const taperFragmentShader = /* glsl */ `
+  precision highp float;
+  uniform sampler2D uBrkRaw;
+  uniform float uPeakKx;
+  uniform float uPeakKz;
+  uniform float uPeakK;
+  void main() {
+    ivec2 ij = ivec2(gl_FragCoord.xy);
+    vec4 v = texelFetch(uBrkRaw, ij, 0);
+    int slot = ij.y / ${BREAKER_FIELDS};
+    if (ij.y - slot * ${BREAKER_FIELDS} == 0 && v.w > 0.0) {
+      vec2 S = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
+      float amp = v.w;
+      for (int d = 1; d <= ${BREAKER_TAPER}; d++) {
+        for (int sg = -1; sg <= 1; sg += 2) {
+          int jn = ij.x + sg * d;
+          if (jn < 0 || jn >= ${BREAKER_COLUMNS}) continue;
+          vec4 nb = texelFetch(uBrkRaw, ivec2(jn, ij.y), 0);
+          float an = nb.w;
+          if (abs(dot(nb.xz - v.xz, S)) > 6.0 || abs(nb.y - v.y) > 6.0) an = 0.0;
+          amp = min(amp, an + float(d) / ${BREAKER_TAPER}.0);
+        }
+      }
+      v.w = amp;
+    }
+    gl_FragColor = v;
   }
 `;
 
@@ -736,11 +1007,13 @@ function lipVertexShader(rows) {
   uniform sampler2D uBrkCols;
   uniform vec4 uBrkWindow; // c0, spacing, nBase, unused
   uniform vec4 uBrkCfg2;   // size, thickness, minHeight, enabled
+  uniform vec4 uBrkCfg3;   // land, join
   uniform float uPeakKx;
   uniform float uPeakKz;
   uniform float uPeakK;
   uniform vec2 uCenter;
   uniform float uTime;
+  uniform float uMaxCrest;
 
   varying vec3 vWorld;
   varying vec3 vNormalW;
@@ -763,46 +1036,21 @@ function lipVertexShader(rows) {
   varying vec2 vLipUV;
   varying vec2 vTube;
 
-  const float THETA = ${BREAKER_THETA.toFixed(4)};
   const float MO = ${mo.toFixed(1)};
-  const int NC = ${BREAKER_COLUMNS};
 
   vec2 gS;
 
-  struct Col { vec3 crest; float amp; vec3 foot; float stage; float a; float b; float plunge; float H; };
+  ${breakerShapeGLSL}
 
-  Col fetchCol(int j, int slot) {
-    j = clamp(j, 0, NC - 1);
-    vec4 t0 = texelFetch(uBrkCols, ivec2(j, slot * 3), 0);
-    vec4 t1 = texelFetch(uBrkCols, ivec2(j, slot * 3 + 1), 0);
-    vec4 t2 = texelFetch(uBrkCols, ivec2(j, slot * 3 + 2), 0);
-    Col c;
-    c.crest = t0.xyz; c.amp = t0.w; c.foot = t1.xyz; c.stage = t1.w;
-    c.a = t2.x; c.b = t2.y; c.plunge = t2.z; c.H = t2.w;
-    return c;
-  }
-
-  // Shape of the sheet at row m: the curl's centre line is an elliptical
-  // arc from the crest, a forward and b down; the sheet is t thick around it.
-  // Returns the point and, in sideOut, +1 on the outside, -1 inside, with the
-  // arc's outward normal (in the travel/up plane) in nOut.
-  vec3 lipPoint(Col c, float m, out vec2 nOut, out float tau, out float side) {
-    float throwF = clamp(c.stage, 0.0, 1.0);
-    float collapse = clamp(c.stage - 1.0, 0.0, 1.5);
-    float tipA = THETA * pow(throwF, 0.8);
-    float a = max(0.01, c.a * c.amp * (1.0 - 0.3 * collapse));
-    float b = max(0.01, c.b * c.amp);
-    float t0 = c.H * uBrkCfg2.y * c.amp * (1.0 + 1.2 * collapse);
+  // The sheet at row m: rows run from the crest along the outside of the
+  // curl to the tip and back along its inside. Returns the point and, in
+  // side, +1 on the outside, -1 inside, with that side's normal (in the
+  // travel/up plane) in nOut.
+  vec3 lipPoint(BrkCol c, float m, out vec2 nOut, out float tau, out float side) {
+    BrkShape s = brkShape(c);
     side = m <= MO ? 1.0 : -1.0;
     tau = m <= MO ? m / MO : (2.0 * MO - m) / MO;
-    float al = tipA * tau;
-    vec2 J = vec2(a * sin(al), -b * (1.0 - cos(al)) - 0.5 * t0);
-    vec2 N = normalize(vec2(sin(al) / a, cos(al) / b));
-    float t = t0 * (1.0 - 0.65 * tau) * sqrt(max(0.0, 1.0 - pow(tau, 6.0)));
-    // A lip barely thrown is a short, thick roll, not a blade.
-    t = max(t, t0 * 0.6 * (1.0 - throwF));
-    vec2 q = J + N * (0.5 * t * side);
-    nOut = N * side;
+    vec2 q = brkSheet(s, s.tipA * tau, side, nOut);
     return c.crest + vec3(gS.x * q.x, q.y, gS.y * q.x);
   }
 
@@ -811,14 +1059,14 @@ function lipVertexShader(rows) {
     int j = int(position.x + 0.5);
     float m = position.y;
     int slot = int(position.z + 0.5);
-    Col c = fetchCol(j, slot);
+    BrkCol c = brkFetch(j, slot);
     // Most columns have no lip: skip the neighbours for those.
-    Col cl = c;
-    Col cr = c;
+    BrkCol cl = c;
+    BrkCol cr = c;
     float jump = 0.0;
     if (c.amp >= 0.002) {
-      cl = fetchCol(j - 1, slot);
-      cr = fetchCol(j + 1, slot);
+      cl = brkFetch(j - 1, slot);
+      cr = brkFetch(j + 1, slot);
       // A neighbour whose crest is far off is another crest (or none):
       // fold the sheet away there so it never spans the gap.
       jump = max(abs(dot(c.crest.xz - cl.crest.xz, gS)), abs(dot(c.crest.xz - cr.crest.xz, gS)));
@@ -887,8 +1135,28 @@ function lipVertexShader(rows) {
     vNormalW = n;
     vWaveHeight = P.y;
     vDistance = length(P.xz - uCenter);
-    float arcLen = max(1.0, (c.a + c.b) * 0.5 * c.amp * THETA * pow(throwF, 0.8));
-    vLip = vec4(1.0, glow, foam, side);
+    // The water under a breaking crest is about its height deep.
+    vDepth = c.H * 1.3;
+    vXi = mix(0.5, 2.8, c.plunge);
+    BrkShape bs = brkShape(c);
+    float arcLen = max(1.0, (c.a + c.b) * 0.5 * c.amp * bs.tipA);
+    // On the inside of the curl the ceiling runs into the tube's back wall
+    // (the sea's face stood up, brkWall) at angle aq: toward there the lip's
+    // own shading hands over to the sea's, and both get the same shade of
+    // the curl overhead, so the two read as one surface of water.
+    float lipness = 1.0;
+    if (side < 0.0) {
+      float tauQ = bs.tipA > 1e-4 ? min(0.3047, 0.5 * bs.tipA) / bs.tipA : 0.0;
+      lipness = smoothstep(tauQ, tauQ + 0.3, tau);
+      float pitching = smoothstep(0.1, 0.5, c.stage) * (1.0 - smoothstep(1.2, 2.0, c.stage));
+      float below = smoothstep(0.5, 3.0, c.crest.y - P.y);
+      vTube = vec2(below * c.amp * pitching * c.plunge, c.amp * (1.0 - smoothstep(0.9, 1.6, c.stage)));
+      vTube.x *= 1.0 - lipness;
+      vTube.y *= 1.0 - lipness;
+    }
+    vLip = vec4(lipness, glow * lipness, foam * lipness, side);
+    // Where it hands over to the sea, the sea's own crest height.
+    vCrest = mix(clamp(P.y / max(0.25, uMaxCrest), -1.0, 1.0), 0.35, lipness);
     // Along the crest in world metres (the window's columns are snapped to
     // their spacing, so the foam does not slide as the camera moves).
     vLipUV = vec2(uBrkWindow.x + float(j) * uBrkWindow.y, (side > 0.0 ? tau : 2.0 - tau) * arcLen);
@@ -904,7 +1172,7 @@ export class BreakerLips {
     this.wave = ocean.water;
     this.probe = new BreakerProbe(this.wave);
     const NC = BREAKER_COLUMNS;
-    const rowsTex = BREAKER_SLOTS * 3;
+    const rowsTex = BREAKER_SLOTS * BREAKER_FIELDS;
     this.target = new THREE.WebGLRenderTarget(NC, rowsTex, {
       type: THREE.FloatType,
       format: THREE.RGBAFormat,
@@ -915,6 +1183,9 @@ export class BreakerLips {
       generateMipmaps: false,
     });
     this.target.texture.colorSpace = THREE.NoColorSpace;
+    // The columns after the taper pass: what the lips and the sea read.
+    this.tapered = this.target.clone();
+    this.tapered.texture.colorSpace = THREE.NoColorSpace;
     const u = ocean.uniforms;
     this.uniforms = {
       uBrkWindow: { value: new THREE.Vector4(0, BREAKER_SPACING, 0, 0) },
@@ -922,7 +1193,7 @@ export class BreakerLips {
       uBrkCfg2: { value: new THREE.Vector4() },
       uBrkCfg3: { value: new THREE.Vector4() },
       uBrkView: { value: new THREE.Vector4(0, 0, 300, 250) },
-      uBrkCols: { value: this.target.texture },
+      uBrkCols: { value: this.tapered.texture },
       uPeakPhaseSpeed: { value: 1 },
       uBrkOn: { value: 0 },
     };
@@ -950,6 +1221,22 @@ export class BreakerLips {
     this.columnScene = new THREE.Scene();
     this.columnScene.add(this.columnMesh);
     this.columnCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.taperMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uBrkRaw: { value: this.target.texture },
+        uPeakKx: u.uPeakKx,
+        uPeakKz: u.uPeakKz,
+        uPeakK: u.uPeakK,
+      },
+      vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }",
+      fragmentShader: taperFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const taperMesh = new THREE.Mesh(quad, this.taperMaterial);
+    taperMesh.frustumCulled = false;
+    this.taperScene = new THREE.Scene();
+    this.taperScene.add(taperMesh);
 
     // The sheet, drawn with the sea's own fragment shader.
     const rows = BREAKER_ROWS + 1;
@@ -1016,7 +1303,7 @@ export class BreakerLips {
     if (++this._readFrame % 4 !== 0) return;
     this._reading = true;
     const t = this.wave.time;
-    r.readRenderTargetPixelsAsync(this.target, 0, 0, this.target.width, this.target.height, this._readBuf)
+    r.readRenderTargetPixelsAsync(this.tapered, 0, 0, this.tapered.width, this.tapered.height, this._readBuf)
       .then(() => {
         this.cpu.set(this._readBuf);
         this.cpuReady = true;
@@ -1043,11 +1330,11 @@ export class BreakerLips {
     for (let attempt = 0; attempt < 12; attempt++) {
       const j = Math.floor(Math.random() * NC);
       const k = Math.floor(Math.random() * BREAKER_SLOTS);
-      const i0 = (k * 3 * NC + j) * 4;
+      const i0 = (k * BREAKER_FIELDS * NC + j) * 4;
       const amp = d[i0 + 3];
       if (!(amp > minAmp)) continue;
-      const i1 = ((k * 3 + 1) * NC + j) * 4;
-      const i2 = ((k * 3 + 2) * NC + j) * 4;
+      const i1 = ((k * BREAKER_FIELDS + 1) * NC + j) * 4;
+      const i2 = ((k * BREAKER_FIELDS + 2) * NC + j) * 4;
       const stage = d[i1 + 3];
       if (stage < 0.25 || stage > 1.8) continue;
       const a = d[i2] * amp * (1 - 0.3 * clamp(stage - 1, 0, 1.5));
@@ -1107,7 +1394,7 @@ export class BreakerLips {
     U.uBrkWindow.value.set(c0, BREAKER_SPACING, nBase, 0);
     U.uBrkCfg.value.set(cfg.onset, cfg.plungeLow, cfg.plungeHigh, cfg.throwTime);
     U.uBrkCfg2.value.set(cfg.size, cfg.thickness, cfg.minHeight, 1);
-    U.uBrkCfg3.value.set(cfg.land, 0, 0, 0);
+    U.uBrkCfg3.value.set(cfg.land, cfg.join, 0, 0);
     U.uPeakPhaseSpeed.value = W.stats.peakPhaseSpeed;
     // Lips fade out toward the edge of what the slots and columns cover.
     const lamLocal = TAU / Math.max(1e-6, W.peakK * Math.max(1, st.ratio) * 1.1);
@@ -1117,6 +1404,8 @@ export class BreakerLips {
     const prev = r.getRenderTarget();
     r.setRenderTarget(this.target);
     r.render(this.columnScene, this.columnCamera);
+    r.setRenderTarget(this.tapered);
+    r.render(this.taperScene, this.columnCamera);
     r.setRenderTarget(prev);
     this._readBack();
   }

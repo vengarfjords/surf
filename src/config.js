@@ -542,6 +542,9 @@ export const TUNING = {
     tubeSize: 1.0,
     tubeThickness: 0.11,
     tubeLand: 0.6,
+    // How far down the face (as a fraction of its height) the tube's back
+    // wall, the face stood up under the lip, leans out into the face again.
+    tubeJoin: 0.95,
     tubeMinHeight: 2.5,
     lipSprayRate: 40,
     aerationAmount: 0.85,
@@ -898,6 +901,7 @@ export const TUNE_CONTROLS = [
   { path: "water.tubeSize", label: "tube size", min: 0.3, max: 1.6, step: 0.01 },
   { path: "water.tubeThickness", label: "lip thickness", min: 0.03, max: 0.3, step: 0.005 },
   { path: "water.tubeLand", label: "lip lands down the face", min: 0.3, max: 1, step: 0.01 },
+  { path: "water.tubeJoin", label: "tube wall joins the face", min: 0.4, max: 1, step: 0.01 },
   { path: "water.tubePlungeLow", label: "plunging from (Iribarren)", min: 0, max: 1, step: 0.01 },
   { path: "water.lipSprayRate", label: "lip spray rate", min: 0, max: 120, step: 1 },
   { path: "water.aerationAmount", label: "aeration", min: 0, max: 1, step: 0.01 },
