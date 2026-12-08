@@ -547,6 +547,14 @@ export const TUNING = {
     tubeJoin: 0.95,
     tubeMinHeight: 2.5,
     lipSprayRate: 40,
+    // Whitewater roller on the front of every broken wave (a turbulent bore
+    // of foam riding down its face), rollerSize times the wave height thick
+    // at most, and the splash-up a landing lip throws, splashSize times the
+    // height. Both shrink with the broken wave as it runs into shallower
+    // water and loses energy.
+    roller: true,
+    rollerSize: 0.45,
+    splashSize: 0.45,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
     // Local nonlinear shallow-water solver over the surf bank. The domain is
@@ -902,6 +910,9 @@ export const TUNE_CONTROLS = [
   { path: "water.tubeThickness", label: "lip thickness", min: 0.03, max: 0.3, step: 0.005 },
   { path: "water.tubeLand", label: "lip lands down the face", min: 0.3, max: 1, step: 0.01 },
   { path: "water.tubeJoin", label: "tube wall joins the face", min: 0.4, max: 1, step: 0.01 },
+  { path: "water.roller", label: "whitewater roller", type: "toggle" },
+  { path: "water.rollerSize", label: "roller thickness (x H)", min: 0, max: 0.8, step: 0.01 },
+  { path: "water.splashSize", label: "splash-up height (x H)", min: 0, max: 1.2, step: 0.01 },
   { path: "water.tubePlungeLow", label: "plunging from (Iribarren)", min: 0, max: 1, step: 0.01 },
   { path: "water.lipSprayRate", label: "lip spray rate", min: 0, max: 120, step: 1 },
   { path: "water.aerationAmount", label: "aeration", min: 0, max: 1, step: 0.01 },

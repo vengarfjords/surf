@@ -600,6 +600,31 @@ export class BreakerContact {
   }
 
   /**
+   * The roller's gate and splash at (x, z) from the tracked lip (mirrors
+   * brkRollerGate in shaders.js): no roller under a lip still in the air,
+   * a splash-up just after it lands. Lowers out.gate, raises out.splash.
+   */
+  gateAt(x, z, out) {
+    if (!this.active) return out;
+    const W = this.probe.wave;
+    const Sx = W.peakDirX;
+    const Sz = W.peakDirZ;
+    const lip = this.lip;
+    const along = (x - lip.cx) * Sx + (z - lip.cz) * Sz;
+    if (along < -25 || along > lip.D + 15) return out;
+    const dl = Math.abs(-x * Sz + z * Sx - this.lateral);
+    if (dl > 40) return out;
+    const k = 1 - smoothstep(25, 40, dl);
+    const amp = lip.amp * k;
+    out.gate = Math.min(out.gate, 1 - amp * mix(0.4, 1, lip.plunge) * (1 - smoothstep(0.85, 1.25, lip.stage)));
+    out.splash = Math.max(
+      out.splash,
+      amp * lip.plunge * smoothstep(0.9, 1.15, lip.stage) * (1 - smoothstep(1.3, 1.9, lip.stage)),
+    );
+    return out;
+  }
+
+  /**
    * Water height at (x, z) with the tube's wall: in front of the stood-up
    * face the sea surface is lower than the heightfield says (the air
    * pocket). h is the heightfield's height there.
@@ -1008,6 +1033,8 @@ function lipVertexShader(rows) {
   uniform vec4 uBrkWindow; // c0, spacing, nBase, unused
   uniform vec4 uBrkCfg2;   // size, thickness, minHeight, enabled
   uniform vec4 uBrkCfg3;   // land, join
+  uniform float uBrkOn;
+  uniform vec4 uRoller;
   uniform float uPeakKx;
   uniform float uPeakKz;
   uniform float uPeakK;
@@ -1035,6 +1062,7 @@ function lipVertexShader(rows) {
   varying vec4 vLip;
   varying vec2 vLipUV;
   varying vec2 vTube;
+  varying vec3 vRoller;
 
   const float MO = ${mo.toFixed(1)};
 
@@ -1077,6 +1105,7 @@ function lipVertexShader(rows) {
     vLip = vec4(0.0);
     vLipUV = vec2(0.0);
     vTube = vec2(0.0);
+    vRoller = vec3(0.0);
     vBreak = 0.0;
     vBreakZone = 0.0;
     vFacePhaseCS = vec2(1.0, 0.0);
@@ -1192,7 +1221,7 @@ export class BreakerLips {
       uBrkCfg: { value: new THREE.Vector4() },
       uBrkCfg2: { value: new THREE.Vector4() },
       uBrkCfg3: { value: new THREE.Vector4() },
-      uBrkView: { value: new THREE.Vector4(0, 0, 300, 250) },
+      uBrkView: { value: new THREE.Vector4(0, 0, 650, 380) },
       uBrkCols: { value: this.tapered.texture },
       uPeakPhaseSpeed: { value: 1 },
       uBrkOn: { value: 0 },
@@ -1383,7 +1412,7 @@ export class BreakerLips {
     const NC = BREAKER_COLUMNS;
     const c0 = Math.floor(camC / BREAKER_SPACING) * BREAKER_SPACING - (NC / 2) * BREAKER_SPACING;
     // Crest numbers: BREAKER_SLOTS of them centred on the camera, so the
-    // slots always reach two local wavelengths either way.
+    // slots always reach three local wavelengths either way.
     const st = W.depthState(cam.x, cam.z, this.probe._ds);
     const argCam = W.peakKx * cam.x + W.peakKz * cam.z + W.peakK * st.delay + W.peakPhaseNow;
     const nCam = (argCam - Math.PI / 2) / TAU;
@@ -1398,7 +1427,7 @@ export class BreakerLips {
     U.uPeakPhaseSpeed.value = W.stats.peakPhaseSpeed;
     // Lips fade out toward the edge of what the slots and columns cover.
     const lamLocal = TAU / Math.max(1e-6, W.peakK * Math.max(1, st.ratio) * 1.1);
-    const reach = Math.min(300, (BREAKER_SLOTS / 2 - 1) * lamLocal);
+    const reach = Math.min(650, (BREAKER_SLOTS / 2 - 1) * lamLocal);
     U.uBrkView.value.set(cam.x, cam.z, reach, (NC / 2) * BREAKER_SPACING - 4);
     const r = this.renderer;
     const prev = r.getRenderTarget();

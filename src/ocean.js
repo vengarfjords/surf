@@ -335,6 +335,8 @@ export class Ocean {
       uPeakKz: { value: this.water.peakKz },
       uPeakPhase: { value: this.water.peakPhaseNow || 0 },
       uBreakerLip: { value: TUNING.water.breakerLip },
+      // Whitewater roller (rollerAt): onset H/h, roller size, splash size, on.
+      uRoller: { value: new THREE.Vector4(0.62, 0.45, 0.45, 1) },
       uFaceSkew: { value: TUNING.water.faceSkew || 0 },
       uMegaOn: { value: 0 },
       uMegaA: { value: new THREE.Vector4() },
@@ -394,6 +396,13 @@ export class Ocean {
     // The same around the camera, so that inside a tube's air pocket it is
     // not taken to be under water.
     this.camLipContact = new BreakerContact(this.lips.probe);
+    // The CPU field holds its whitewater roller back under a lip still in
+    // the air, as the sea's vertex shader does from the breaker columns.
+    this.water.rollerGate = (x, z, g) => {
+      this.lipContact.gateAt(x, z, g);
+      this.camLipContact.gateAt(x, z, g);
+      return g;
+    };
     this._lipSheet = {};
     this.scene.add(this.lips.mesh);
 
@@ -510,6 +519,7 @@ export class Ocean {
         uniform float uBathyExtent;
         uniform float uBathyMaxDepth;
         uniform float uAerationAmount;
+        uniform vec4 uRoller;
         uniform float uFoamPersistence;
         uniform float uBreakRatio;
         uniform float uHs;
@@ -565,6 +575,7 @@ export class Ocean {
         varying vec4 vLip;
         varying vec2 vLipUV;
         varying vec2 vTube;
+        varying vec3 vRoller;
 
         ${glslNoise}
         ${glslFog}
@@ -893,6 +904,11 @@ export class Ocean {
 
           // ---- breaking and aeration ------------------------------------
           float broken = smoothstep(0.15, 0.7, vBreak);
+          // With the roller on, the whitewater on a breaking face is the
+          // roller's own (rollerAt in shaders.js): it is there because the
+          // wave has broken and lost energy there, not painted on where
+          // waves tend to break.
+          if (uRoller.w > 0.5) broken = smoothstep(0.05, 0.5, vRoller.x);
           // Under a lip that is still pitching the face is green water.
           broken *= 1.0 - vTube.y;
           float roller = 1.0 - smoothstep(0.1, 1.3, vFacePhase);
@@ -1006,6 +1022,19 @@ export class Ocean {
           foam *= 1.0 - 0.9 * vTube.y;
           aeration *= 1.0 - 0.8 * vTube.y;
           vec2 wake = vDistance < 120.0 && vLip.x < 0.5 ? simFoamAt(p) : vec2(0.0);
+          // The roller and the splash-up are fresh whitewater: a churning
+          // heap of foam clots, lumpy at the scale of metres.
+          float rollerWW = 0.0;
+          #ifndef LIP_SURFACE
+          rollerWW = clamp(vRoller.x * 1.25 + vRoller.z, 0.0, 1.4);
+          #endif
+          if (rollerWW > 0.0) {
+            wake.y = max(wake.y, rollerWW);
+            vec2 rp = p * 0.45 + vec2(uTime * 0.35, -uTime * 0.28);
+            vec2 rb = vec2(vnoise(rp) - vnoise(rp + vec2(0.31, 0.0)), vnoise(rp + 7.3) - vnoise(rp + vec2(7.3, 7.61)));
+            microN = normalize(microN + vec3(rb.x, 0.0, rb.y) * 2.6 * min(1.0, rollerWW));
+            aeration = max(aeration, 0.85 * min(1.0, rollerWW));
+          }
           float freshCover = smoothstep(0.1, 0.55, wake.y);
           float foamDensity = max(foam, max(wake.x * 1.05, wake.y * 1.7));
           // On the lip the pattern is laid along the sheet, not projected
@@ -1251,7 +1280,17 @@ export class Ocean {
               float lumpShade = 0.84 + 0.34 * smoothstep(0.3, 0.8, lump) - 0.12 * crease;
               foamLit *= mix(1.0, lumpShade, freshCover * (1.0 - smoothstep(25.0, 60.0, vDistance)));
             }
-            foamLit = max(foamLit, above * mix(0.95, 1.1, foamTex));
+            // The roller is a heap metres high: lit by its shape. Tops
+            // and the side toward the sun bright, the undersides of its
+            // lumps and the face turned from the sky grey, at every distance.
+            if (rollerWW > 0.0) {
+              float skyF = 0.5 + 0.5 * microN.y;
+              float sunF = max(dot(microN, uSunDir), 0.0);
+              float big = fbm2(p * 0.22 + vec2(uTime * 0.12, -uTime * 0.09));
+              float rShade = (0.5 + 0.38 * skyF + 0.3 * sunF) * (0.82 + 0.36 * big);
+              foamLit *= mix(1.0, rShade, min(1.0, rollerWW));
+            }
+            foamLit = max(foamLit, above * mix(0.95, 1.1, foamTex) * (1.0 - 0.3 * min(1.0, rollerWW)));
             above = mix(above, foamLit, foamCover * 0.94);
 
 
@@ -1459,6 +1498,12 @@ export class Ocean {
     this.uniforms.uPeakKz.value = this.water.peakKz;
     this.uniforms.uPeakPhase.value = this.water.peakPhaseNow || 0;
     this.uniforms.uBreakerLip.value = TUNING.water.breakerLip;
+    this.uniforms.uRoller.value.set(
+      TUNING.water.tubeOnset ?? 0.62,
+      TUNING.water.rollerSize ?? 0.45,
+      TUNING.water.splashSize ?? 0.45,
+      TUNING.water.roller === false ? 0 : 1,
+    );
     this.uniforms.uFaceSkew.value = TUNING.water.faceSkew || 0;
     const w = TUNING.water;
     this.uniforms.uMegaOn.value = w.megaWave && w.megaHeight > 0 ? 1 : 0;

@@ -9,8 +9,10 @@
  */
 export const MAX_WAVES = 128;
 // Breaker column layout (breaker.js imports these).
-export const BREAKER_SLOTS = 6;
-export const BREAKER_COLUMNS = 256;
+// 8 crests and 384 columns 2 m apart: lips are drawn out to about 650 m
+// along the swell and 380 m along the crest from the camera.
+export const BREAKER_SLOTS = 8;
+export const BREAKER_COLUMNS = 384;
 // Texture rows per slot: crest, foot and stage, shape, the tube wall's join.
 export const BREAKER_FIELDS = 4;
 // Profile of a lip's arc in units of its two radii: the tip ends at this angle.
@@ -21,7 +23,8 @@ export const BREAKER_THETA = 2.35;
  * lip's shape and the tube's back wall. Used by the lip sheet and by the sea
  * surface, which stands its face up into that wall, so the two meet exactly.
  * Mirrored on the CPU by lipShape / tubeWall / tubePush in breaker.js. Needs
- * uBrkCols, uBrkCfg2 (size, thickness, ...) and uBrkCfg3 (land, join) declared.
+ * uBrkCols, uBrkWindow, uBrkOn, uBrkCfg2 (size, thickness, ...), uBrkCfg3
+ * (land, join), uRoller, uPeakKx/Kz/K declared.
  */
 export const breakerShapeGLSL = /* glsl */ `
 const float BRK_THETA = ${BREAKER_THETA.toFixed(4)};
@@ -130,6 +133,74 @@ vec2 brkWallAt(BrkWall w, float u, out vec2 tang) {
   tang = length(d) > 1e-5 ? normalize(d) : vec2(0.0, -1.0);
   return (2.0 * t3 - 3.0 * t2 + 1.0) * w.V + (t3 - 2.0 * t2 + t) * m0
     + (3.0 * t2 - 2.0 * t3) * w.J + (t3 - t2) * m1;
+}
+
+// The whitewater roller and splash-up on a broken wave's front face
+// (rollerAt in field.js). uRoller = (onset, rollerSize, splashSize, on).
+// Returns (height, d height / ds along travel, roller cover, splash cover).
+vec4 rollerAt(float A, float phi, float rUnbroken, float skewS, float kLocal, float gate, float splash,
+              float lat, float time) {
+  vec4 r = vec4(0.0);
+  if (uRoller.w < 0.5) return r;
+  float H = 2.0 * A;
+  float beta = smoothstep(uRoller.x, uRoller.x + 0.2, rUnbroken) * smoothstep(0.8, 2.5, H);
+  if (beta <= 0.0 && splash <= 0.0) return r;
+  float as = asin(min(0.95, skewS));
+  float dphids = phi >= 0.0 ? kLocal * 3.14159265 / (3.14159265 - 2.0 * as)
+                            : kLocal * 3.14159265 / (3.14159265 + 2.0 * as);
+  float u = (phi + 0.3) / 1.6;
+  if (beta > 0.0 && u > 0.0 && u < 1.0) {
+    float sn = sin(3.14159265 * u);
+    float prof = sn * sn * (1.0 - 0.5 * u);
+    float dprof = 2.0 * sn * cos(3.14159265 * u) * 3.14159265 * (1.0 - 0.5 * u) - 0.5 * sn * sn;
+    float lump = 1.0 + 0.28 * sin(lat * 0.37 + phi * 2.3 - time * 1.9) * sin(lat * 0.21 - phi * 3.1 + time * 1.1 + 1.7);
+    float t = uRoller.y * H * beta * gate;
+    r.x = t * prof * lump;
+    r.y = t * dprof * lump / 1.6 * dphids;
+    r.z = beta * gate * smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.82, 1.0, u));
+  }
+  if (splash > 0.0) {
+    float v = (phi - 1.95) / 0.5;
+    if (abs(v) < 3.0) {
+      float e = exp(-v * v);
+      float sh = uRoller.z * H * splash;
+      r.x += sh * e;
+      r.y += sh * e * -2.0 * v / 0.5 * dphids;
+      r.w = splash * smoothstep(0.1, 0.5, e);
+    }
+  }
+  return r;
+}
+
+// Gate and splash for the roller at a point (rollerGate in breaker.js): under
+// a lip still in the air there is no roller yet; just after it lands there
+// is a splash-up. Blended between the two nearest columns.
+vec2 brkRollerGate(vec2 xz, vec2 S) {
+  vec2 gs = vec2(1.0, 0.0);
+  if (uBrkOn < 0.5) return gs;
+  vec2 C = vec2(-S.y, S.x);
+  float cjf = (dot(xz, C) - uBrkWindow.x) / uBrkWindow.y;
+  if (cjf <= 0.0 || cjf >= ${BREAKER_COLUMNS - 1}.0) return gs;
+  int j0 = int(cjf);
+  float fj = cjf - float(j0);
+  vec2 acc = vec2(0.0);
+  for (int side = 0; side < 2; side++) {
+    int j = j0 + side;
+    vec2 g = vec2(1.0, 0.0);
+    for (int k = 0; k < ${BREAKER_SLOTS}; k++) {
+      int r0 = k * ${BREAKER_FIELDS};
+      vec4 t0 = texelFetch(uBrkCols, ivec2(j, r0), 0);
+      if (t0.w < 0.002) continue;
+      vec4 t1 = texelFetch(uBrkCols, ivec2(j, r0 + 1), 0);
+      float along = dot(xz - t0.xz, S);
+      if (along < -25.0 || along > dot(t1.xz - t0.xz, S) + 15.0) continue;
+      float plunge = texelFetch(uBrkCols, ivec2(j, r0 + 2), 0).z;
+      g.x = min(g.x, 1.0 - t0.w * mix(0.4, 1.0, plunge) * (1.0 - smoothstep(0.85, 1.25, t1.w)));
+      g.y = max(g.y, t0.w * plunge * smoothstep(0.9, 1.15, t1.w) * (1.0 - smoothstep(1.3, 1.9, t1.w)));
+    }
+    acc += (side == 0 ? 1.0 - fj : fj) * g;
+  }
+  return acc;
 }
 
 // A face point (x along travel, y up, from the crest) moved onto the wall
@@ -307,6 +378,11 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     uniform vec4 uBrkCfg2;
     uniform vec4 uBrkCfg3;
     uniform float uBrkOn;
+    uniform vec4 uRoller;
+    uniform float uTime;
+    // Whitewater roller on the front of a broken wave: cover (0..1),
+    // thickness in metres, splash-up cover.
+    varying vec3 vRoller;
 
     vec2 simSample(vec2 world) {
       vec2 uv = (world - uSimCenter) / uSimExtent + 0.5;
@@ -330,6 +406,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       float shoal = 1.0;
       float breakMask = 0.0;
       float skew = 0.0;
+      float shoalRaw = 1.0;
       if (uDepthResponse > 0.5) {
         float x0 = max(1e-4, uPeakK * depth);
         ratio = clamp(1.0 / sqrt(tanh(x0)), 0.65, 4.5);
@@ -340,7 +417,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
         float fc = -fo.x * fDir.y + fo.y * fDir.x;
         float fAlong = smoothstep(-uFocusReach, -30.0, fs) * (1.0 - smoothstep(150.0, 360.0, fs));
         float focus = 1.0 + uFocusGain * fAlong * exp(-(fc * fc) / (2.0 * uFocusCross * uFocusCross));
-        float shoalRaw = clamp(pow(uShoalRef / depth, uShoalStrength), 0.5, 3.2) * focus;
+        shoalRaw = clamp(pow(uShoalRef / depth, uShoalStrength), 0.5, 3.2) * focus;
         float hsLocal = uHs * shoalRaw;
         breakMask = smoothstep(uBreakRatio - uBreakSoftness, uBreakRatio + uBreakSoftness, hsLocal / depth);
         skew = uFaceSkew * smoothstep(uBreakRatio * 0.3, uBreakRatio * 0.95, hsLocal / depth);
@@ -456,6 +533,34 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
         dhdz += dLip * (uPeakKz + uPeakK * delayGrad.y);
       }
       h += lip;
+
+      // The whitewater roller and the splash-up (rollerAt).
+      vRoller = vec3(0.0);
+      vec2 rollerSlope = vec2(0.0);
+      if (uRoller.w > 0.5 && breakMask > 0.001) {
+        vec2 xzA = base.xz + vec2(horizX, horizZ);
+        vec2 gs = brkRollerGate(xzA, peakDir);
+        float rawFp = atan(-slopeAlong, swellH);
+        float phiR = rawFp;
+        if (skewS > 0.0) {
+          float a = asin(skewS);
+          float front = 3.14159265 - 2.0 * a;
+          float d = rawFp - a;
+          d -= 6.28318531 * floor(d / 6.28318531);
+          phiR = d < front ? d * 3.14159265 / front : 3.14159265 + (d - front) * 3.14159265 / (6.28318531 - front);
+          if (phiR > 3.14159265) phiR -= 6.28318531;
+        }
+        float rUnb = (2.0 * envelope * (shoalRaw / max(1e-3, shoal))) / max(0.3, depth);
+        float lat = dot(xzA, vec2(-peakDir.y, peakDir.x));
+        vec4 ro = rollerAt(envelope, phiR, rUnb, skewS, kLocalPeak, gs.x, gs.y, lat, uTime);
+        if (ro.x != 0.0) {
+          h += ro.x;
+          rollerSlope = ro.y * peakDir;
+          dhdx += rollerSlope.x;
+          dhdz += rollerSlope.y;
+        }
+        vRoller = vec3(ro.z, ro.x, ro.w);
+      }
 
       // Mega wave height and slope, and its face phase and whitewater: the
       // upper front face of each crest feathers white.
@@ -589,7 +694,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       // only contributes a third of its slope, so big groundswell stays glassy.
       // Whitecaps key off the wind sea: the swell's own slope (and the
       // steepened face it is reshaped into) is not a whitecap.
-      vCapSlope = vSlope - swellSlope * 0.65 - skewSlope - mega.y * megaDir;
+      vCapSlope = vSlope - swellSlope * 0.65 - skewSlope - rollerSlope - mega.y * megaDir;
       // Iribarren number for breaker type. Doing this in the vertex shader
       // costs four bathymetry taps per vertex instead of per fragment.
       float be = 8.0;
