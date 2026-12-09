@@ -1198,10 +1198,17 @@ function lipVertexShader(rows) {
     float collapse = smoothstep(0.96, 1.18, c.stage);
     // Foam: the tumbling tip, the feathered crest it left, and all of it as
     // the tube collapses. Spilling breakers are white almost at once.
-    float tipFoam = smoothstep(0.78, 1.0, tau) * (0.3 + 0.7 * throwF);
+    float tipFoam = smoothstep(0.6, 1.0, tau) * (0.4 + 0.6 * throwF);
     float rootFoam = (1.0 - smoothstep(0.0, 0.18, tau)) * 0.35 * (side > 0.0 ? 1.0 : 0.3);
+    // As the lip comes down toward the water it is already being torn up
+    // from its leading edge back, so the section about to land whitens.
+    float approach = smoothstep(0.6, 1.0, c.stage) * smoothstep(0.15, 0.8, tau) * 0.8;
     float spill = 1.0 - c.plunge;
-    float foam = clamp(max(max(tipFoam, rootFoam), collapse) + spill * spill * 0.6, 0.0, 1.0);
+    // A storm sea's wave carries foam streaks up its face and over the
+    // lip from the breaking that came before (torn into lace by the
+    // pattern in the sea's shader).
+    float storm = 0.3;
+    float foam = clamp(max(max(max(tipFoam, rootFoam), collapse), approach) + spill * spill * 0.6 + storm, 0.0, 1.0);
     // Thin water glows: the curtain far from the root, inside and out.
     float glow = smoothstep(0.15, 0.7, tau) * (1.0 - collapse) * (0.5 + 0.5 * c.plunge);
 

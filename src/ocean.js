@@ -1141,7 +1141,7 @@ export class Ocean {
           // A lip that has landed is torn into whitewater: a churned,
           // lumpy heap lit by its shape, as the roller is, never a flat
           // white sheet.
-          rollerWW = clamp(vLip.z * vLip.x * 1.2 - 0.15, 0.0, 1.1);
+          rollerWW = clamp(vLip.z * vLip.x * 1.3 - 0.4, 0.0, 1.1);
           #endif
           if (rollerWW > 0.0) {
             wake.y = max(wake.y, rollerWW);

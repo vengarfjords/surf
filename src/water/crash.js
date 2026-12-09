@@ -94,7 +94,11 @@ const VERT = /* glsl */ `
       * smoothstep(0.12, 0.5, c.amp) * mix(0.35, 1.0, c.plunge);
     // Spray torn off the lip while it is in the air.
     float pitch = smoothstep(0.3, 0.6, c.stage) * (1.0 - smoothstep(1.0, 1.3, c.stage)) * smoothstep(0.2, 0.6, c.amp);
-    if ((feather ? pitch : crash) < 0.01) { hide(); return; }
+    // Spray and mist run ahead of the impact along the crest, into the
+    // section that is about to land, so the crash has no hard side.
+    float crashS = smoothstep(0.75, 1.05, c.stage) * (1.0 - smoothstep(1.6, 2.3, c.stage))
+      * smoothstep(0.12, 0.5, c.amp) * mix(0.35, 1.0, c.plunge);
+    if ((feather ? pitch : (kindR < 0.45 ? crash : crashS)) < 0.01) { hide(); return; }
 
     vec2 S = uWave.xy;
     vec2 C = vec2(-S.y, S.x);
@@ -113,7 +117,9 @@ const VERT = /* glsl */ `
     if (uFoamSimView.w > 0.5 && uvL.x > 0.01 && uvL.x < 0.99 && uvL.y > 0.01 && uvL.y < 0.99) {
       surf = texture2D(uFoamSrc, uvL).a;
     }
-    float lat = (h1 - 0.5) * uBrkWindow.y * 1.3;
+    // Each column's share spreads a little along the crest (more for the
+    // heap, which boils out sideways), so the crash has no hard edge.
+    float lat = (h1 - 0.5) * (uBrkWindow.y * 1.3 + (kindR < 0.45 ? 0.35 : 0.2) * H);
     float ta = age * T;
     float cW = uWave.z;
     // The jet's impact throws up a splash-up, which falls and throws up
@@ -158,7 +164,7 @@ const VERT = /* glsl */ `
       size = H * mix(0.03, 0.08, h2) * (1.0 + 2.5 * age) * uWWind.z;
       center = vec3(land.x + S.x * along + C.x * lat, surf + 0.5 + rise, land.y + S.y * along + C.y * lat);
       center.xz += uWWind.xy * 3.0 * ta;
-      vAlpha = life * crash * (0.3 + 0.3 * pulse);
+      vAlpha = life * crashS * (0.3 + 0.3 * pulse);
       stretch = 1.8;
     } else if (!feather) {
       // Mist: a veil over the whole crash, drifting downwind.
@@ -167,7 +173,7 @@ const VERT = /* glsl */ `
       size = H * mix(0.18, 0.35, h3) * (0.8 + 0.6 * age) * uWWind.z;
       center = vec3(land.x + S.x * along + C.x * lat, surf + H * (0.15 + 0.55 * h4) + 1.5 * ta, land.y + S.y * along + C.y * lat);
       center.xz += uWWind.xy * 4.0 * ta;
-      vAlpha = life * crash * 0.16;
+      vAlpha = life * crashS * 0.16;
     } else {
       // Feathering: spray torn off the top of the lip and off its leading
       // edge as it is thrown, blown on by the wind and falling.
