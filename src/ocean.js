@@ -1137,6 +1137,12 @@ export class Ocean {
             aeration = max(aeration, simFresh * 0.6);
           }
           #endif
+          #ifdef LIP_SURFACE
+          // A lip that has landed is torn into whitewater: a churned,
+          // lumpy heap lit by its shape, as the roller is, never a flat
+          // white sheet.
+          rollerWW = clamp(vLip.z * vLip.x * 1.2 - 0.15, 0.0, 1.1);
+          #endif
           if (rollerWW > 0.0) {
             wake.y = max(wake.y, rollerWW);
             vec2 rp = p * 0.45 + vec2(uTime * 0.35, -uTime * 0.28);
@@ -1430,6 +1436,12 @@ export class Ocean {
               float skyF = 0.5 + 0.5 * microN.y;
               float sunF = max(dot(microN, uSunDir), 0.0);
               float big = fbm2(p * 0.22 + vec2(uTime * 0.12, -uTime * 0.09));
+              #ifdef LIP_SURFACE
+              // On a torn-up lip the whitewater is dragged down the sheet
+              // in streaks: grey runnels between brighter ridges.
+              float stk = fbm2(vec2(vLipUV.x * 0.3, vLipUV.y * 0.045 - uTime * 0.4) + 2.7);
+              big = mix(big, stk, 0.7);
+              #endif
               float rShade = (0.5 + 0.38 * skyF + 0.3 * sunF) * (0.82 + 0.36 * big);
               foamLit *= mix(1.0, rShade, min(1.0, rollerWW));
             }

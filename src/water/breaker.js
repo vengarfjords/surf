@@ -619,7 +619,7 @@ export class BreakerContact {
     if (dl > 40) return out;
     const k = 1 - smoothstep(25, 40, dl);
     const amp = lip.amp * k;
-    out.gate = Math.min(out.gate, 1 - Math.min(1, amp * 1.6) * mix(0.6, 1, lip.plunge) * (1 - smoothstep(1.2, 1.8, lip.stage)));
+    out.gate = Math.min(out.gate, 1 - Math.min(1, amp * 1.6) * mix(0.6, 1, lip.plunge) * (1 - smoothstep(1.05, 1.4, lip.stage)));
     out.splash = Math.max(
       out.splash,
       amp * lip.plunge * smoothstep(1.0, 1.2, lip.stage) * (1 - smoothstep(1.4, 2.0, lip.stage)),
@@ -1193,9 +1193,9 @@ function lipVertexShader(rows) {
     n = length(n) > 1e-6 ? normalize(n) : ref;
 
     float throwF = clamp(c.stage, 0.0, 1.0);
-    // A lip stays clear water until it lands: it is torn up and turns
-    // white only after the impact (Erinin et al. 2023, plunging breakers).
-    float collapse = smoothstep(1.05, 1.7, c.stage);
+    // A lip stays clear water until it lands; the impact tears it up and
+    // the whole crashing section turns to whitewater within moments.
+    float collapse = smoothstep(0.96, 1.18, c.stage);
     // Foam: the tumbling tip, the feathered crest it left, and all of it as
     // the tube collapses. Spilling breakers are white almost at once.
     float tipFoam = smoothstep(0.78, 1.0, tau) * (0.3 + 0.7 * throwF);
@@ -1270,7 +1270,8 @@ function lipVertexShader(rows) {
     }
     // On the sheet this carries how far along the curl a point is (0 at the
     // root, 1 at the tip), which tears the tip into tongues.
-    vLipRoot = tau * smoothstep(0.3, 0.7, throwF) * (1.0 - smoothstep(1.3, 2.0, c.stage));
+    // Once the lip has landed its tip is inside the crash: no tongues.
+    vLipRoot = tau * smoothstep(0.3, 0.7, throwF) * (1.0 - smoothstep(1.0, 1.15, c.stage));
     gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.0);
   }
 `;

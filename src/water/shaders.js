@@ -214,7 +214,7 @@ vec2 brkRollerGate(vec2 xz, vec2 S) {
       float plunge = texelFetch(uBrkCols, ivec2(j, r0 + 2), 0).z;
       // While the lip is up it is the crest: no roller may stand up through
       // its root until it has landed and the splash-up has taken over.
-      g.x = min(g.x, 1.0 - min(1.0, t0.w * 1.6) * mix(0.6, 1.0, plunge) * (1.0 - smoothstep(1.2, 1.8, t1.w)));
+      g.x = min(g.x, 1.0 - min(1.0, t0.w * 1.6) * mix(0.6, 1.0, plunge) * (1.0 - smoothstep(1.05, 1.4, t1.w)));
       g.y = max(g.y, t0.w * plunge * smoothstep(1.0, 1.2, t1.w) * (1.0 - smoothstep(1.4, 2.0, t1.w)));
     }
     acc += (side == 0 ? 1.0 - fj : fj) * g;
