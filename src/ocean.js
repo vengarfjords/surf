@@ -1039,8 +1039,11 @@ export class Ocean {
           // churned heap too; the residual sheet is torn into patches and
           // lace by the foam pattern below.
           if (vFoamSim.x + vFoamSim.y > 0.002) {
-            float simFresh = smoothstep(0.08, 0.9, vFoamSim.x);
-            float simRes = smoothstep(0.03, 0.9, vFoamSim.y);
+            // As the foam thins it tears: holes open where the noise is low
+            // and the edges fray, first in the fresh heap, then in the sheet.
+            float tearN = fbm2(p * 0.07 + vec2(uTime * 0.02, -uTime * 0.015)) * 0.6 + vnoise(p * 0.33 + 4.1) * 0.4;
+            float simFresh = smoothstep(0.4, 0.75, vFoamSim.x * 0.95 + (tearN - 0.5) * 0.7 + 0.05);
+            float simRes = smoothstep(0.5, 0.85, vFoamSim.y * 0.9 + (tearN - 0.5) * 0.9 + 0.12);
             if (vLip.x < 0.5) wake.y = max(wake.y, simFresh * 1.1);
             foam = max(foam, max(simFresh, simRes * 0.8));
             aeration = max(aeration, simFresh * 0.6);

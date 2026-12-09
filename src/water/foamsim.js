@@ -247,7 +247,7 @@ export class FoamSim {
     U.uPrev.value = src.texture;
     U.uView.value.set(cx, cz, E, 0);
     U.uPrevView.value.set(this.prevCenter.x, this.prevCenter.y, E, 0);
-    U.uStep.value.set(h, cfg.foamFreshLife ?? 4, cfg.foamResidualLife ?? 45, cfg.foamSource ?? 1.2);
+    U.uStep.value.set(h, cfg.foamFreshLife ?? 3, cfg.foamResidualLife ?? 45, cfg.foamSource ?? 0.45);
     const wd = this.ocean.uniforms.uWindDir.value;
     const drift = cfg.foamDrift ?? 0.6;
     U.uFlow.value.set(wd.x * drift + W.peakDirX * 0.25, wd.y * drift + W.peakDirZ * 0.25, cfg.foamEddies ?? 0.9, W.time);

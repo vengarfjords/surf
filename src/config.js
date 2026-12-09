@@ -561,10 +561,10 @@ export const TUNING = {
     // swirl), its dense fresh foam lasting foamFreshLife seconds and the
     // thin sheet it leaves foamResidualLife seconds.
     foamSim: true,
-    foamSource: 1.2,
+    foamSource: 0.45,
     foamDrift: 0.6,
     foamEddies: 0.9,
-    foamFreshLife: 4,
+    foamFreshLife: 3,
     foamResidualLife: 45,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
