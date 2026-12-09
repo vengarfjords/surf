@@ -212,7 +212,9 @@ vec2 brkRollerGate(vec2 xz, vec2 S) {
       float along = dot(xz - t0.xz, S);
       if (along < -25.0 || along > dot(t1.xz - t0.xz, S) + 15.0) continue;
       float plunge = texelFetch(uBrkCols, ivec2(j, r0 + 2), 0).z;
-      g.x = min(g.x, 1.0 - t0.w * mix(0.4, 1.0, plunge) * (1.0 - smoothstep(0.85, 1.25, t1.w)));
+      // While the lip is up it is the crest: no roller may stand up through
+      // its root until it has landed and the splash-up has taken over.
+      g.x = min(g.x, 1.0 - min(1.0, t0.w * 1.6) * mix(0.6, 1.0, plunge) * (1.0 - smoothstep(1.2, 1.8, t1.w)));
       g.y = max(g.y, t0.w * plunge * smoothstep(0.9, 1.15, t1.w) * (1.0 - smoothstep(1.3, 1.9, t1.w)));
     }
     acc += (side == 0 ? 1.0 - fj : fj) * g;
@@ -441,6 +443,10 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     // surface itself leaves them at zero.
     varying vec4 vLip;
     varying vec2 vLipUV;
+    varying float vLipUnroll;
+    // 1 on the face's top between the crest and the tube wall's start,
+    // which lies inside a lip's root (brkPush).
+    varying float vLipRoot;
     // Under a breaker's curl: how much of the sky it hides (x) and how
     // clean the face below a pitching lip stays (y).
     varying vec2 vTube;
@@ -750,6 +756,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
           vec3 dOff = vec3(0.0);
           vec2 dN = vec2(0.0);
           float wSum = 0.0;
+          float rootSum = 0.0;
           for (int side = 0; side < 2; side++) {
             int j = j0 + side;
             float cw = side == 0 ? 1.0 - fj : fj;
@@ -767,9 +774,11 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
               dOff += cw * vec3(pr.x - along, pr.y - (world.y - c.crest.y), 0.0);
               dN += cw * wt * pr.zw;
               wSum += cw * wt;
+              rootSum += cw * (along < bw.xS && c.amp > 0.25 ? 1.0 : 0.0);
               break;
             }
           }
+          vLipRoot = rootSum;
           if (wSum > 1e-4) {
             world.xz += peakDir * dOff.x;
             world.y += dOff.y;
@@ -834,6 +843,8 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       vPeakCrest = 0.5 + 0.5 * sin(peakArg);
       vLip = vec4(0.0);
       vLipUV = vec2(0.0);
+      vLipUnroll = 0.0;
+      vLipRoot = 0.0;
 
       // The breaker columns (breaker.js) over this point: inside a tube the
       // curl overhead hides most of the sky, and the face under a lip that

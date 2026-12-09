@@ -9,6 +9,7 @@ import {
   BREAKER_THETA,
   MAX_WAVES,
   breakerShapeGLSL,
+  surfaceDetailGLSL,
   waveFunctionsGLSL,
 } from "./shaders.js";
 
@@ -60,6 +61,8 @@ export const BREAKER_ROWS = 56;
 
 // Columns over which a lip grows in from its shoulder (the taper pass).
 const BREAKER_TAPER = 6;
+// Columns on either side the lip's shape is smoothed over (taper pass).
+const BREAKER_SMOOTH = 3;
 
 const TAU = Math.PI * 2;
 
@@ -616,7 +619,7 @@ export class BreakerContact {
     if (dl > 40) return out;
     const k = 1 - smoothstep(25, 40, dl);
     const amp = lip.amp * k;
-    out.gate = Math.min(out.gate, 1 - amp * mix(0.4, 1, lip.plunge) * (1 - smoothstep(0.85, 1.25, lip.stage)));
+    out.gate = Math.min(out.gate, 1 - Math.min(1, amp * 1.6) * mix(0.6, 1, lip.plunge) * (1 - smoothstep(1.2, 1.8, lip.stage)));
     out.splash = Math.max(
       out.splash,
       amp * lip.plunge * smoothstep(0.9, 1.15, lip.stage) * (1 - smoothstep(1.3, 1.9, lip.stage)),
@@ -1000,26 +1003,57 @@ const taperFragmentShader = /* glsl */ `
   uniform float uPeakKx;
   uniform float uPeakKz;
   uniform float uPeakK;
+  bool sameCrest(vec4 a, vec4 b, vec2 S) {
+    return abs(dot(b.xz - a.xz, S)) <= 6.0 && abs(b.y - a.y) <= 6.0;
+  }
   void main() {
     ivec2 ij = ivec2(gl_FragCoord.xy);
     vec4 v = texelFetch(uBrkRaw, ij, 0);
     int slot = ij.y / ${BREAKER_FIELDS};
-    if (ij.y - slot * ${BREAKER_FIELDS} == 0 && v.w > 0.0) {
-      vec2 S = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
-      float amp = v.w;
+    int r0 = slot * ${BREAKER_FIELDS};
+    vec4 c0 = texelFetch(uBrkRaw, ivec2(ij.x, r0), 0);
+    if (c0.w <= 0.0) { gl_FragColor = v; return; }
+    vec2 S = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
+    // Each column is worked out on its own, so neighbours 2 m apart can
+    // disagree on the lip's reach, height or stage by a metre or more: the
+    // sheet showed those as creases running down the curl. Smooth every
+    // field over the columns of the same crest within ${BREAKER_SMOOTH} on
+    // either side.
+    vec4 acc = v * ${BREAKER_SMOOTH + 1}.0;
+    float wsum = ${BREAKER_SMOOTH + 1}.0;
+    for (int d = 1; d <= ${BREAKER_SMOOTH}; d++) {
+      for (int sg = -1; sg <= 1; sg += 2) {
+        int jn = ij.x + sg * d;
+        if (jn < 0 || jn >= ${BREAKER_COLUMNS}) continue;
+        vec4 n0 = texelFetch(uBrkRaw, ivec2(jn, r0), 0);
+        if (n0.w <= 0.0 || !sameCrest(c0, n0, S)) continue;
+        float w = float(${BREAKER_SMOOTH + 1} - d);
+        acc += texelFetch(uBrkRaw, ivec2(jn, ij.y), 0) * w;
+        wsum += w;
+      }
+    }
+    vec4 sm = acc / wsum;
+    // Crest and foot are positions: smooth them along the travel direction
+    // only, so a column stays on its own line across the crest.
+    if (ij.y - r0 <= 1) sm.xz = v.xz + S * dot(sm.xz - v.xz, S);
+    if (ij.y == r0) {
+      // A lip grows in over BREAKER_TAPER columns from a neighbour that has
+      // none (or belongs to another crest), so it narrows to nothing at its
+      // shoulders instead of ending in a cut.
+      float amp = c0.w;
       for (int d = 1; d <= ${BREAKER_TAPER}; d++) {
         for (int sg = -1; sg <= 1; sg += 2) {
           int jn = ij.x + sg * d;
           if (jn < 0 || jn >= ${BREAKER_COLUMNS}) continue;
           vec4 nb = texelFetch(uBrkRaw, ivec2(jn, ij.y), 0);
           float an = nb.w;
-          if (abs(dot(nb.xz - v.xz, S)) > 6.0 || abs(nb.y - v.y) > 6.0) an = 0.0;
+          if (!sameCrest(c0, nb, S)) an = 0.0;
           amp = min(amp, an + float(d) / ${BREAKER_TAPER}.0);
         }
       }
-      v.w = amp;
+      sm.w = amp;
     }
-    gl_FragColor = v;
+    gl_FragColor = sm;
   }
 `;
 
@@ -1061,6 +1095,8 @@ function lipVertexShader(rows) {
   varying float vFoamField;
   varying vec4 vLip;
   varying vec2 vLipUV;
+  varying float vLipUnroll;
+  varying float vLipRoot;
   varying vec2 vTube;
   varying vec3 vRoller;
   varying vec2 vFoamSim;
@@ -1071,6 +1107,7 @@ function lipVertexShader(rows) {
   vec2 gS;
 
   ${breakerShapeGLSL}
+  ${surfaceDetailGLSL}
 
   // The sheet at row m: rows run from the crest along the outside of the
   // curl to the tip and back along its inside. Returns the point and, in
@@ -1110,6 +1147,8 @@ function lipVertexShader(rows) {
     vRoller = vec3(0.0);
     vFoamSim = vec2(0.0);
     vDetail = vec2(0.0, 1.0);
+    vLipUnroll = 0.0;
+    vLipRoot = 0.0;
     vBreak = 0.0;
     vBreakZone = 0.0;
     vFacePhaseCS = vec2(1.0, 0.0);
@@ -1164,6 +1203,20 @@ function lipVertexShader(rows) {
     // Thin water glows: the curtain far from the root, inside and out.
     float glow = smoothstep(0.15, 0.7, tau) * (1.0 - collapse) * (0.5 + 0.5 * c.plunge);
 
+    // At its root the sheet grows out of the sea, which carries the wind
+    // chop (detail.js) that the columns leave out: lay the same chop on
+    // the root so the two meet without a step, fading it out up the curl.
+    {
+      float rootW = 1.0 - smoothstep(0.0, 0.3, tau);
+      if (rootW > 0.0) {
+        vec3 chs; vec2 cdisp; vec3 cgrad;
+        float fade = 1.0 - smoothstep(uChopCfg.z * 0.5, uChopCfg.z, length(P.xz - uCenter));
+        chopAt(P.xz, fade, chs, cdisp, cgrad);
+        P += vec3(cdisp.x, chs.x, cdisp.y) * rootW;
+        n = normalize(n + vec3(-chs.y, 0.0, -chs.z) * rootW);
+      }
+    }
+
     vWorld = P;
     vNormalW = n;
     vWaveHeight = P.y;
@@ -1187,12 +1240,30 @@ function lipVertexShader(rows) {
       vTube.x *= 1.0 - lipness;
       vTube.y *= 1.0 - lipness;
     }
+    // On the outside, the root is the back of the wave: there too the
+    // sheet takes the sea's shading, so the crest has no line along it.
+    if (side > 0.0) lipness = smoothstep(0.02, 0.25, tau);
     vLip = vec4(lipness, glow * lipness, foam * lipness, side);
     // Where it hands over to the sea, the sea's own crest height.
     vCrest = mix(clamp(P.y / max(0.25, uMaxCrest), -1.0, 1.0), 0.35, lipness);
     // Along the crest in world metres (the window's columns are snapped to
     // their spacing, so the foam does not slide as the camera moves).
     vLipUV = vec2(uBrkWindow.x + float(j) * uBrkWindow.y, (side > 0.0 ? tau : 2.0 - tau) * arcLen);
+    // Unrolled: arc length from where the sheet joins the sea (the crest
+    // outside, the back wall's top inside) minus the ground it covers
+    // along the travel direction, so the patterns laid by it run on from
+    // the sea's without a step and are not smeared down the curtain.
+    {
+      float xP = dot(P.xz - c.crest.xz, gS);
+      if (side > 0.0) {
+        vLipUnroll = tau * arcLen - xP;
+      } else {
+        float tauQ = bs.tipA > 1e-4 ? min(0.3047, 0.5 * bs.tipA) / bs.tipA : 0.0;
+        vec2 nq; float tq; float sq;
+        vec3 PQ = lipPoint(c, 2.0 * MO - tauQ * MO, nq, tq, sq);
+        vLipUnroll = -(tau - tauQ) * arcLen - (xP - dot(PQ.xz - c.crest.xz, gS));
+      }
+    }
     gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.0);
   }
 `;

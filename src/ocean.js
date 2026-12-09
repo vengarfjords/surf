@@ -586,6 +586,8 @@ export class Ocean {
         varying float vFoamField;
         varying vec4 vLip;
         varying vec2 vLipUV;
+        varying float vLipUnroll;
+        varying float vLipRoot;
         varying vec2 vTube;
         varying vec3 vRoller;
         // (churn weight, gust) from the vertex shader (detail.js).
@@ -833,6 +835,12 @@ export class Ocean {
         void main() {
           // Rebuilt per pixel from its interpolated unit vector, so it wraps
           // cleanly through the trough (see vFacePhaseCS in shaders.js).
+          // The face's top inside a lip's root is covered by the lip on both
+          // sides; where the coarse sea mesh cut a chord out from under the
+          // curved ceiling it showed as a flap. The lip is drawn there.
+          #ifndef LIP_SURFACE
+          if (vLipRoot > 0.5) discard;
+          #endif
           float vFacePhase = atan(vFacePhaseCS.y, vFacePhaseCS.x);
           #ifdef LIP_SURFACE
           gSoftDown = 1.0;
@@ -841,8 +849,20 @@ export class Ocean {
           #endif
           vec3 n = normalize(vNormalW);
           vec3 view = normalize(uCameraPos - vWorld);
-          float footW = length(fwidth(vWorld.xz));
-          vec2 detail = detailSlope(vWorld.xz, vDistance, footW);
+          // Surface coordinates for everything patterned. On the sea they
+          // are its x, z; on a lip's curtain, which hangs nearly vertical,
+          // x, z barely change down the sheet and a pattern laid by them was
+          // smeared into vertical streaks and lines down the tube: there
+          // they are the sheet's own (along the crest, along the arc).
+          vec2 surfP = vWorld.xz;
+          #ifdef LIP_SURFACE
+          // The sheet unrolled flat along the travel direction: its arc
+          // length from where it joins the sea, so the coordinates run on
+          // from the sea's without a step.
+          surfP = vWorld.xz + vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK) * vLipUnroll;
+          #endif
+          float footW = length(fwidth(surfP));
+          vec2 detail = detailSlope(surfP, vDistance, footW);
           // Gusts roughen the ripples, lulls smooth them: the darker cat's
           // paws and pale slicks that drift across a windy sea.
           float gustR = 0.4 + 0.6 * clamp(vDetail.y, 0.3, 1.7);
@@ -865,7 +885,7 @@ export class Ocean {
             gRippleVar += 0.02 * fadeB;
           }
           #endif
-          float microHeight = detailHeight(vWorld.xz, vDistance);
+          float microHeight = detailHeight(surfP, vDistance);
           vec3 microN = normalize(vec3(n.x + detail.x, n.y, n.z + detail.y));
           // A lip is smooth, fast water: no wind ripples on it, but long
           // glassy flow lines running down the sheet from the crest.
@@ -875,10 +895,13 @@ export class Ocean {
             vec3 ls = normalize(cross(n, lc));
             vec2 lu = vLipUV;
             float t = uTime * 0.7;
-            float h0 = vnoise(vec2(lu.x * 0.8, lu.y * 0.07 - t));
-            float hx = vnoise(vec2(lu.x * 0.8 + 0.25, lu.y * 0.07 - t));
-            float hy = vnoise(vec2(lu.x * 0.8, lu.y * 0.07 - t + 0.25));
-            vec2 g = vec2(hx - h0, hy - h0) * vec2(3.2, 0.6);
+            // The lines meander (warped across the crest as they run down
+            // the sheet) and are gentle, so they never read as bars.
+            float lw = lu.x + (vnoise(vec2(lu.x * 0.09, lu.y * 0.05 - t * 0.3) + 4.0) - 0.5) * 6.0;
+            float h0 = vnoise(vec2(lw * 0.6, lu.y * 0.07 - t));
+            float hx = vnoise(vec2(lw * 0.6 + 0.25, lu.y * 0.07 - t));
+            float hy = vnoise(vec2(lw * 0.6, lu.y * 0.07 - t + 0.25));
+            vec2 g = vec2(hx - h0, hy - h0) * vec2(1.3, 0.5);
             // Toward the tube's back wall the sea's own ripples take over.
             microN = normalize(mix(microN, normalize(n + lc * g.x + ls * g.y), vLip.x));
           }
@@ -900,7 +923,7 @@ export class Ocean {
           vec2 megaDir = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
           bool megaFront = vFacePhase > 0.0 && megaRise > 0.02;
 
-          vec2 p = vWorld.xz;
+          vec2 p = surfP;
           float crest = clamp(vCrest, 0.0, 1.0);
           // Only strong horizontal compression reads as a whitecap; a big
           // swell squeezes every crest a little without breaking it.
@@ -1046,8 +1069,9 @@ export class Ocean {
             vec2 lu = vLipUV;
             // Lines down the curtain: stretched along the sheet, a metre or
             // two apart across the crest, drifting down as the lip falls.
-            float lineN = vnoise(vec2(lu.x * 0.55, lu.y * 0.05 - uTime * 0.25) + 3.7);
-            lineN = lineN * 0.65 + vnoise(vec2(lu.x * 1.7, lu.y * 0.12 - uTime * 0.4) + 9.1) * 0.35;
+            float lux = lu.x + (vnoise(vec2(lu.x * 0.09, lu.y * 0.05) + 4.0) - 0.5) * 6.0;
+            float lineN = vnoise(vec2(lux * 0.55, lu.y * 0.05 - uTime * 0.25) + 3.7);
+            lineN = lineN * 0.65 + vnoise(vec2(lux * 1.7, lu.y * 0.12 - uTime * 0.4) + 9.1) * 0.35;
             float lines = smoothstep(0.55, 0.85, lineN);
             float blot = fbm2(vec2(lu.x * 0.21, lu.y * 0.16 - uTime * 0.3) + 1.3);
             float lipFoam = clamp(vLip.z * (0.55 + 0.9 * blot) + lines * 0.45 * (0.3 + vLip.z), 0.0, 1.2);
