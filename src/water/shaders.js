@@ -451,6 +451,10 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     // Under a breaker's curl: how much of the sky it hides (x) and how
     // clean the face below a pitching lip stays (y).
     varying vec2 vTube;
+    // Foam on a big, steep wave's face is laid out unrolled up the face:
+    // offset along the travel direction (m), its weight, and the swell's
+    // local amplitude (m).
+    varying vec3 vUnroll;
     uniform sampler2D uBrkCols;
     uniform vec4 uBrkWindow;
     uniform vec4 uBrkCfg2;
@@ -622,6 +626,18 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       float onFront = smoothstep(-0.45, 0.05, facePhase) * (1.0 - smoothstep(0.8, 1.5, facePhase));
       float waveBreak = breakMask * waveSize * onFront;
 
+      // A big, steep wave's foam is laid out unrolled up its face (ocean.js):
+      // the front face mapped by its height from trough to crest, the back
+      // by its phase, so the foam's coordinates run on over a face that
+      // stands near vertical instead of being projected straight down it.
+      // Zero at every crest (where a lip's own unrolled coordinates join the
+      // sea's) and the same on both sides of every trough. Only the steep
+      // waves: on the rest the foam stays where it was.
+      float unrollW = smoothstep(0.45, 0.9, kLocalPeak * envelope / max(0.05, 1.0 - skewS));
+      float unrollH = 2.0 * envelope;
+      float unrollF = facePhase >= 0.0 ? -unrollH * (0.5 - 0.5 * cos(facePhase)) : unrollH * facePhase / 3.14159265;
+      vUnroll = vec3(unrollF * unrollW, unrollW, envelope);
+
       float peakArg = uPeakKx * base.x + uPeakKz * base.z + uPeakK * delay + uPeakPhase;
       float lipPhase = peakArg - 0.55;
       float lipSin = sin(lipPhase);
@@ -785,6 +801,11 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
             world.y += dOff.y;
             h += dOff.y;
             swellOnlyH += dOff.y;
+            // The foam's unrolled coordinate runs on down the wall by its
+            // own drop: the face's top, nearly level, is stood up here, and
+            // laid by the face's height alone its foam hung down the wall in
+            // long teeth.
+            vUnroll.x += dOff.y * vUnroll.y;
             vec3 S3 = vec3(peakDir.x, 0.0, peakDir.y);
             vec3 C3 = vec3(bC.x, 0.0, bC.y);
             float lc = clamp(dot(n, C3), -0.95, 0.95);
@@ -852,6 +873,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       // curl overhead hides most of the sky, and the face under a lip that
       // is still pitching is green water, not whitewater.
       vTube = vec2(0.0);
+      float foamBall = 0.0;
       if (uBrkOn > 0.5) {
         vec2 bC = vec2(-peakDir.y, peakDir.x);
         float cj = (dot(world.xz, bC) - uBrkWindow.x) / uBrkWindow.y;
@@ -869,9 +891,37 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
             float pitching = smoothstep(0.1, 0.5, t1.w) * (1.0 - smoothstep(1.2, 2.0, t1.w));
             vTube.x = max(vTube.x, under * below * t0.w * pitching * t2.z);
             vTube.y = max(vTube.y, under * t0.w * (1.0 - smoothstep(0.9, 1.6, t1.w)));
+            // The foam ball: where the lip beside this section has landed,
+            // its whitewater bursts out sideways too, into the tube of the
+            // section still pitching, and boils up the face from its foot.
+            if (t1.w < 1.15 && t0.w > 0.1 && under > 0.01) {
+              float Hk = max(2.0, t2.w * t0.w);
+              float hf = (world.y - t1.y) / max(1.0, t0.y - t1.y);
+              float faceW = under * (1.0 - smoothstep(0.45, 0.95, hf));
+              if (faceW > 0.01) {
+                float reachL = 0.8 * Hk;
+                float near = 0.0;
+                for (int d = 1; d <= 6; d++) {
+                  float dl = float(d * 2) * uBrkWindow.y;
+                  if (dl > reachL + uBrkWindow.y) break;
+                  float fall = 1.0 - smoothstep(0.15 * reachL, reachL, dl);
+                  for (int sg = -1; sg <= 1; sg += 2) {
+                    int jj = j + sg * d * 2;
+                    if (jj < 0 || jj > ${BREAKER_COLUMNS} - 1) continue;
+                    vec4 n0 = texelFetch(uBrkCols, ivec2(jj, k * ${BREAKER_FIELDS}), 0);
+                    if (n0.w < 0.1) continue;
+                    float st = texelFetch(uBrkCols, ivec2(jj, k * ${BREAKER_FIELDS} + 1), 0).w;
+                    float landed = smoothstep(1.0, 1.15, st) * (1.0 - smoothstep(1.7, 2.3, st));
+                    near = max(near, landed * fall * smoothstep(0.1, 0.4, n0.w));
+                  }
+                }
+                foamBall = max(foamBall, near * faceW * smoothstep(0.1, 0.5, t0.w));
+              }
+            }
           }
         }
       }
+      vRoller.x = max(vRoller.x, foamBall * 0.9);
     }
   `;
 }

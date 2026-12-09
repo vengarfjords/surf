@@ -94,9 +94,11 @@ const VERT = /* glsl */ `
       * smoothstep(0.12, 0.5, c.amp) * mix(0.35, 1.0, c.plunge);
     // Spray torn off the lip while it is in the air.
     float pitch = smoothstep(0.3, 0.6, c.stage) * (1.0 - smoothstep(1.0, 1.3, c.stage)) * smoothstep(0.2, 0.6, c.amp);
-    // Spray and mist run ahead of the impact along the crest, into the
-    // section that is about to land, so the crash has no hard side.
-    float crashS = smoothstep(0.75, 1.05, c.stage) * (1.0 - smoothstep(1.6, 2.3, c.stage))
+    // Spray and mist come out of the impact: none where the lip is still
+    // in the air (a veil hanging in the trough before it lands read as
+    // smoke). The section beside a crash gets the foam ball instead
+    // (shaders.js), and the spray spreads along the crest from it.
+    float crashS = smoothstep(0.95, 1.1, c.stage) * (1.0 - smoothstep(1.6, 2.3, c.stage))
       * smoothstep(0.12, 0.5, c.amp) * mix(0.35, 1.0, c.plunge);
     if ((feather ? pitch : (kindR < 0.45 ? crash : crashS)) < 0.01) { hide(); return; }
 

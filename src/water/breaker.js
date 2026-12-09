@@ -1099,6 +1099,7 @@ function lipVertexShader(rows) {
   varying float vLipRoot;
   varying float vLipTear;
   varying vec2 vTube;
+  varying vec3 vUnroll;
   varying vec3 vRoller;
   varying vec2 vFoamSim;
   varying vec2 vDetail;
@@ -1151,6 +1152,7 @@ function lipVertexShader(rows) {
     vLipUnroll = 0.0;
     vLipRoot = 0.0;
     vLipTear = 0.0;
+    vUnroll = vec3(0.0);
     vBreak = 0.0;
     vBreakZone = 0.0;
     vFacePhaseCS = vec2(1.0, 0.0);

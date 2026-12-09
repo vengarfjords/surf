@@ -594,6 +594,9 @@ export class Ocean {
         varying float vLipRoot;
         varying float vLipTear;
         varying vec2 vTube;
+        // Unrolled foam coordinate offset on a big wave's face, its weight
+        // and the swell's local amplitude (shaders.js).
+        varying vec3 vUnroll;
         varying vec3 vRoller;
         // (churn weight, gust) from the vertex shader (detail.js).
         varying vec2 vDetail;
@@ -677,9 +680,9 @@ export class Ocean {
         // lace of bubble walls that wind and break; thicker foam fills the
         // cells in until it is an opaque white sheet with a few holes.
         // Returns coverage and a shading term (bright where it is thick).
-        vec2 foamPattern(vec2 p, float density, float dist) {
-          // Pixel footprint in metres, taken before any branch.
-          float foot = length(fwidth(p));
+        // (foot is the pixel's footprint in metres: fwidth of p, which must
+        // be taken outside any branch.)
+        vec2 foamPatternF(vec2 p, float density, float dist, float foot) {
           if (density < 0.01) return vec2(0.0, 0.5);
           float near = 1.0 - smoothstep(30.0, 170.0, dist);
           float patchN = fbm2(p * 0.45 + vec2(uTime * 0.02, -uTime * 0.015));
@@ -744,6 +747,33 @@ export class Ocean {
           cover *= 1.0 - 0.35 * holes * near;
           float shade = clamp(0.25 + 0.4 * smoothstep(0.2, 1.0, d) + 0.45 * s - 0.2 * holes, 0.0, 1.0);
           return vec2(cover, shade);
+        }
+
+        vec2 foamPattern(vec2 p, float density, float dist) {
+          // Pixel footprint in metres, taken before any branch.
+          return foamPatternF(p, density, dist, length(fwidth(p)));
+        }
+
+        // A slope (b along the crest, b across it) as a tilt of the normal
+        // in the surface's own plane: on flat water that is x, z, but on a
+        // face that stands near vertical, or a lip's curtain, it is along
+        // the crest and up the face.
+        vec3 surfaceTilt(vec2 b, vec3 n) {
+          vec3 t1 = normalize(vec3(-uPeakKz, 0.0, uPeakKx) + vec3(1e-6, 0.0, 0.0));
+          vec3 t2 = cross(n, t1);
+          float l2 = length(t2);
+          t2 = l2 > 1e-4 ? t2 / l2 : vec3(0.0, 0.0, 1.0);
+          return t1 * b.x + t2 * b.y;
+        }
+
+        // The boil of fresh whitewater: clots a few metres across, lumps
+        // within them, and fine churn, all on the move.
+        float churnNoise(vec2 p) {
+          vec2 cp = p + (vec2(vnoise(p * 1.3 + 2.0), vnoise(p * 1.3 - 6.0)) - 0.5) * 0.9;
+          float c1 = fbm2(cp * 2.2 + vec2(uTime * 0.3, -uTime * 0.22));
+          float c2 = vnoise(cp * 6.5 - vec2(uTime * 0.7, uTime * 0.45));
+          float c3 = vnoise(cp * 17.0 + vec2(uTime * 1.1, -uTime * 0.8));
+          return c1 * 0.6 + c2 * 0.28 + c3 * 0.12;
         }
 
         float foamTexture(vec2 p, float dist) {
@@ -957,22 +987,63 @@ export class Ocean {
           bool megaFront = vFacePhase > 0.0 && megaRise > 0.02;
 
           vec2 p = surfP;
+          // On a big, steep wave the foam is laid on its face unrolled: the
+          // sea's own coordinates run on up the face by its height (vUnroll,
+          // shaders.js) instead of being projected straight down onto it. At
+          // a distance a near-vertical face is drawn with one row of long
+          // triangles, and a pattern laid by x, z was smeared down it in
+          // straight streaks that read as rain.
+          float bigW = 0.0;
+          // Height up a big wave, 0 in its trough and 1 at its crest.
+          float relH = 0.5;
+          #ifndef LIP_SURFACE
+          p -= vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK) * vUnroll.x;
+          bigW = vUnroll.y;
+          relH = (vWorld.y + vUnroll.z) / max(0.5, 2.0 * vUnroll.z);
+          #endif
+          // The trough's old foam is drawn up a big wave's face toward its
+          // crest: rafts tens of metres across with thin lace between them,
+          // rising with the water. Most on a stormy sea.
+          float faceDens = 0.0;
+          #ifndef LIP_SURFACE
+          if (bigW > 0.01) {
+            float onFrontF = smoothstep(-0.3, 0.2, vFacePhase) * (1.0 - smoothstep(2.2, 2.9, vFacePhase));
+            float raft = fbm2(p * 0.04 + vec2(7.3, 1.9));
+            float sea = mix(0.3, 1.0, smoothstep(0.3, 1.25, uFoamAmount));
+            faceDens = bigW * onFrontF * (0.12 + 0.55 * smoothstep(0.35, 0.8, raft)) * sea;
+          }
+          #endif
           float crest = clamp(vCrest, 0.0, 1.0);
           // Only strong horizontal compression reads as a whitecap; a big
           // swell squeezes every crest a little without breaking it.
           float compression = 1.0 - smoothstep(0.0, 0.42, vJacobian);
           float slopeEnergy = smoothstep(0.08, 0.22, length(vCapSlope));
+          // A big wave's face is spanned by a few long triangles, and these
+          // vertex values (vCrest clamped at the sea's usual crest height)
+          // were spread down them in slanted bands: the edge of the white
+          // crest hung down the face in drips. There the crest is the top of
+          // the wave's own height.
+          float crestBand = -1.0;
+          if (bigW > 0.01 && uMegaOn < 0.5) {
+            compression *= 1.0 - bigW;
+            slopeEnergy = mix(slopeEnergy, 0.7, bigW);
+            crestBand = bigW;
+          }
           float foamNoise = fbm2(p * 0.31 + vec2(uTime * 0.014, -uTime * 0.009));
           float perpA = dot(p, uWindDir);
           float perpB = dot(p, vec2(-uWindDir.y, uWindDir.x));
           float lace = vnoise(vec2(perpA * 0.32 + uTime * 0.05, perpB * 1.9 - uTime * 0.04) + 13.7);
           float windMask = smoothstep(0.4, 0.72, foamNoise * 0.72 + lace * 0.42);
           float crestMask = smoothstep(0.12, 0.7, crest);
+          // (Not under a curl that is still pitching: the face drawn up into
+          // the lip is clear green water.)
+          if (crestBand > 0.0) crestMask = mix(crestMask, smoothstep(0.68, 0.92, relH) * (1.0 - 0.85 * vTube.y), crestBand);
           float foamSignal =
             crestMask * (0.38 + slopeEnergy * 0.5 + windMask * 0.4) +
             compression * 2.2;
           float threshold = uFoamThreshold / max(0.35, uWhitecaps);
           float foam = smoothstep(threshold, threshold + 0.2, foamSignal) * min(1.0, uFoamAmount * uWhitecaps);
+          float crestCap = foam;
           // Scattered wind whitecaps: short-lived patches on the wind-sea
           // crests, the white flecks that cover the reference sea.
           float capCell = vnoise(vec2(perpA * 0.045 - uTime * 0.11, perpB * 0.09) + 3.1);
@@ -993,6 +1064,8 @@ export class Ocean {
           }
           // A mega face is swept clean by its own flow; keep its caps sparse.
           windCaps *= 1.0 - 0.75 * smoothstep(0.05, 0.3, megaRise);
+          // (On a big wave's face its own foam stands for them.)
+          windCaps *= 1.0 - 0.8 * bigW;
           foam = max(foam, windCaps * 0.85 * clamp(uWhitecaps - 0.4, 0.0, 1.0));
           foam *= 1.0 - smoothstep(1500.0, 5200.0, vDistance);
 
@@ -1096,24 +1169,36 @@ export class Ocean {
           // from the crest, a ragged white tip, and the whole of it once the
           // tube collapses.
           float lipSheet = vLip.x;
+          // The lip's foam is laid on the sheet. The jet carries the face's
+          // foam up over the crest and down the curtain toward the tip and
+          // stretches it as it goes: the lace is drawn out two and a half
+          // times along the flow, wanders across it and runs down the sheet
+          // at about 3 m/s. (Long straight streaks read as rain.)
+          vec2 lipFP = vLipUV;
+          #ifdef LIP_SURFACE
+          {
+            vec2 lu = vLipUV;
+            float wob = (fbm2(vec2(lu.x * 0.05, lu.y * 0.03 - uTime * 0.12) + 4.0) - 0.5) * 10.0;
+            lipFP = vec2(lu.x + wob, lu.y * 0.4 - uTime * 1.3);
+          }
+          #endif
+          float lipFoot = length(fwidth(lipFP));
           if (lipSheet > 0.0) {
             foam *= 1.0 - lipSheet;
             aeration *= 1.0 - lipSheet;
             vec2 lu = vLipUV;
-            // Lines down the curtain: stretched along the sheet, a metre or
-            // two apart across the crest, drifting down as the lip falls.
-            float lux = lu.x + (vnoise(vec2(lu.x * 0.09, lu.y * 0.05) + 4.0) - 0.5) * 6.0;
+            float lux = lipFP.x;
+            // Faint lines down the curtain, a metre or two apart.
             float lineN = vnoise(vec2(lux * 0.55, lu.y * 0.05 - uTime * 0.25) + 3.7);
             lineN = lineN * 0.65 + vnoise(vec2(lux * 1.7, lu.y * 0.12 - uTime * 0.4) + 9.1) * 0.35;
-            // Faint streaks only: bright bands read as ribs on a shell.
-            float lines = smoothstep(0.62, 0.9, lineN) * 0.12;
-            // Whitewater on a lip is streaked down the sheet by its flow
-            // (long feathered streaks), not laid on in round patches.
-            float blot = fbm2(vec2(lux * 0.45, lu.y * 0.06 - uTime * 0.3) + 1.3) * 0.7
-              + vnoise(vec2(lux * 1.7, lu.y * 0.2 - uTime * 0.5) + 6.1) * 0.3;
-            float shred = vnoise(vec2(lux * 0.8, lu.y * 0.35 - uTime * 0.6) + 2.3);
+            float lines = smoothstep(0.66, 0.92, lineN) * 0.08;
+            // Rafts of thick foam metres across with clear green water
+            // between them, drawn out down the sheet and torn into shreds.
+            float raft = fbm2(vec2(lux * 0.1, lu.y * 0.04 - uTime * 0.45) + 1.3) * 0.75
+              + vnoise(vec2(lux * 0.35, lu.y * 0.13 - uTime * 0.9) + 6.1) * 0.25;
+            float shred = vnoise(vec2(lux * 0.6, lu.y * 0.22 - uTime * 0.9) + 2.3);
             // The tip tears into tongues and holes, never an even white rim.
-            float lipFoam = clamp(smoothstep(0.15, 0.65, vLip.z * (0.35 + 0.9 * blot + 0.5 * shred)) * 1.1 + lines, 0.0, 1.2);
+            float lipFoam = clamp(vLip.z * (0.25 + 1.2 * smoothstep(0.3, 0.72, raft) + 0.35 * shred) + lines, 0.0, 1.2);
             foam = max(foam, max(lipFoam, lipEdge * 0.7) * lipSheet);
             aeration = max(aeration, vLip.z * 0.35 * lipSheet);
           }
@@ -1125,42 +1210,20 @@ export class Ocean {
           // water drawn up into the curl: no whitecaps or old foam on it.
           foam *= 1.0 - 0.35 * vTube.y;
           aeration *= 1.0 - 0.3 * vTube.y;
-          // A steep face in a storm is never clean: the foam left by the
-          // waves before is drawn up it toward the crest in long streaks
-          // and lace, stretched by the water rising up the face, and the
-          // face under a curl is streaked most, as it is sucked up into
-          // the lip. They drift upward with the water.
-          float faceStreak = 0.0;
-          #ifndef LIP_SURFACE
-          {
-            float steep = smoothstep(0.2, 0.55, 1.0 - n.y);
-            float wantS = min(1.0, max(steep, vTube.y * 1.3)) * (1.0 - smoothstep(250.0, 600.0, vDistance));
-            if (wantS > 0.01) {
-              vec2 cDir = vec2(-uPeakKz, uPeakKx) / max(1e-6, uPeakK);
-              float lat = dot(vWorld.xz, cDir);
-              float up = vWorld.y;
-              float t = uTime;
-              float wob = (vnoise(vec2(lat * 0.05, up * 0.04 - t * 0.1) + 3.3) - 0.5) * 5.0;
-              float s1 = fbm2(vec2((lat + wob) * 0.28, up * 0.05 - t * 0.55) + 0.7);
-              float s2 = vnoise(vec2((lat + wob) * 0.9, up * 0.16 - t * 1.1) + 5.9);
-              float lace = s1 * 0.7 + s2 * 0.3;
-              float patchy = fbm2(vec2(lat * 0.03, up * 0.02 - t * 0.08) + 9.1);
-              // Densest near the crest, where it is drawn up from, thinning
-              // and torn into lace down the face.
-              float high = smoothstep(-0.3, 0.85, vCrest);
-              float holes = vnoise(vec2((lat - wob) * 0.6, up * 0.3 - t * 0.9) + 1.1);
-              faceStreak = smoothstep(0.46, 0.72, lace + 0.3 * (patchy - 0.5) + 0.12 * (high - 0.5))
-                * mix(0.45, 1.0, high) * (0.65 + 0.35 * smoothstep(0.25, 0.6, holes)) * wantS;
-              aeration = max(aeration, faceStreak * 0.35);
-            }
-          }
-          #endif
-          vec2 wake = vDistance < 120.0 && vLip.x < 0.5 ? simFoamAt(p) : vec2(0.0);
+          foam = max(foam, faceDens * (1.0 - 0.3 * vTube.y));
+          vec2 wake = vDistance < 120.0 && vLip.x < 0.5 ? simFoamAt(vWorld.xz) : vec2(0.0);
           // The roller and the splash-up are fresh whitewater: a churning
           // heap of foam clots, lumpy at the scale of metres.
           float rollerWW = 0.0;
           #ifndef LIP_SURFACE
           rollerWW = clamp(vRoller.x * 1.25 + vRoller.z, 0.0, 1.4);
+          // The white top of a big, steep wave, standing well above the sea's
+          // usual crests, is spilling: whitewater tumbling down the face, a
+          // churning heap lit by its lumps with a ragged toe, not a flat
+          // white cap. (Not inside a curl: the face drawn up into a pitching
+          // lip is green.)
+          float spillTop = smoothstep(0.74, 0.95, relH);
+          rollerWW = max(rollerWW, crestCap * bigW * spillTop * 0.8 * (1.0 - 0.75 * vTube.y));
           // Simulated foam: fresh whitewater dropped behind a bore is a
           // churned heap too; the residual sheet is torn into patches and
           // lace by the foam pattern below.
@@ -1185,7 +1248,7 @@ export class Ocean {
             wake.y = max(wake.y, rollerWW);
             vec2 rp = p * 0.45 + vec2(uTime * 0.35, -uTime * 0.28);
             vec2 rb = vec2(vnoise(rp) - vnoise(rp + vec2(0.31, 0.0)), vnoise(rp + 7.3) - vnoise(rp + vec2(7.3, 7.61)));
-            microN = normalize(microN + vec3(rb.x, 0.0, rb.y) * 2.6 * min(1.0, rollerWW));
+            microN = normalize(microN + surfaceTilt(rb, n) * 2.6 * min(1.0, rollerWW));
             aeration = max(aeration, 0.85 * min(1.0, rollerWW));
           }
           float freshCover = smoothstep(0.1, 0.55, wake.y);
@@ -1193,23 +1256,21 @@ export class Ocean {
           // On the lip the pattern is laid along the sheet, not projected
           // straight down onto a curtain that hangs nearly vertical.
           #ifdef LIP_SURFACE
-          vec2 fp = vLip.x >= 0.999 ? foamPattern(vLipUV, foamDensity, vDistance)
-            : vLip.x <= 0.001 ? foamPattern(p, foamDensity, vDistance)
-            : mix(foamPattern(p, foamDensity, vDistance), foamPattern(vLipUV, foamDensity, vDistance), vLip.x);
+          float footP = length(fwidth(p));
+          vec2 fp = vLip.x >= 0.999 ? foamPatternF(lipFP, foamDensity, vDistance, lipFoot)
+            : vLip.x <= 0.001 ? foamPatternF(p, foamDensity, vDistance, footP)
+            : mix(foamPatternF(p, foamDensity, vDistance, footP), foamPatternF(lipFP, foamDensity, vDistance, lipFoot), vLip.x);
           #else
           vec2 fp = foamPattern(p, foamDensity, vDistance);
+          aeration = max(aeration, fp.x * 0.3 * bigW);
           #endif
-          float foamCover = max(fp.x, faceStreak);
+          float foamCover = fp.x;
           float foamTex = fp.y;
           // Fresh whitewater is not a sheet: it is a heap of churned clots
           // that fray at the edge into tongues and lumps, with holes of
           // aerated turquoise water between them, and it boils.
           if (freshCover > 0.01 && vDistance < 80.0) {
-            vec2 cp = p + (vec2(vnoise(p * 1.3 + 2.0), vnoise(p * 1.3 - 6.0)) - 0.5) * 0.9;
-            float c1 = fbm2(cp * 2.2 + vec2(uTime * 0.3, -uTime * 0.22));
-            float c2 = vnoise(cp * 6.5 - vec2(uTime * 0.7, uTime * 0.45));
-            float c3 = vnoise(cp * 17.0 + vec2(uTime * 1.1, -uTime * 0.8));
-            float churnN = c1 * 0.6 + c2 * 0.28 + c3 * 0.12;
+            float churnN = churnNoise(p);
             float heap = clamp(wake.y, 0.0, 1.4) * (0.45 + 1.1 * churnN);
             float wwCover = smoothstep(0.32, 0.7, heap);
             float hole = smoothstep(0.4, 0.24, churnN) * (1.0 - 0.7 * smoothstep(0.9, 1.4, wake.y));
@@ -1230,7 +1291,7 @@ export class Ocean {
               vnoise(wp + uTime * 0.6) - vnoise(wp + vec2(0.37, 0.0) + uTime * 0.6),
               vnoise(wp + vec2(5.1, 2.3) - uTime * 0.5) - vnoise(wp + vec2(5.1, 2.67) - uTime * 0.5)
             );
-            microN = normalize(microN + vec3(bump.x, 0.0, bump.y) * 2.2 * clamp(f + d * 0.4, 0.0, 1.0));
+            microN = normalize(microN + surfaceTilt(bump, n) * 2.2 * clamp(f + d * 0.4, 0.0, 1.0));
           }
 
           float nearSurface = clamp(1.0 - abs(uUnderwater - 0.5) * 2.0, 0.0, 1.0);
@@ -1353,7 +1414,7 @@ export class Ocean {
               // shifts by that times the water's thickness; in screen terms
               // the shift shrinks with distance. The centimetre ripples only
               // shimmer the image, which the soft lookup below stands for.
-              vec2 pw = rippleFrame(p);
+              vec2 pw = rippleFrame(surfP);
               vec2 sLong = texture2D(uRipple0, pw / uRippleL.x).xy
                 + texture2D(uRipple1, pw / uRippleL.y + 0.37).xy * 0.6;
               vec2 tilt = -rippleWorld(sLong) * (uDetailStrength / 0.55);
@@ -1475,9 +1536,9 @@ export class Ocean {
               float sunF = max(dot(microN, uSunDir), 0.0);
               float big = fbm2(p * 0.22 + vec2(uTime * 0.12, -uTime * 0.09));
               #ifdef LIP_SURFACE
-              // On a torn-up lip the whitewater is dragged down the sheet
-              // in streaks: grey runnels between brighter ridges.
-              float stk = fbm2(vec2(vLipUV.x * 0.3, vLipUV.y * 0.045 - uTime * 0.4) + 2.7);
+              // On a torn-up lip the whitewater is dragged down the sheet:
+              // grey runnels between brighter ridges, drawn out along it.
+              float stk = fbm2(vec2(lipFP.x * 0.22, lipFP.y * 0.25) + 2.7);
               big = mix(big, stk, 0.7);
               #endif
               float rShade = (0.5 + 0.38 * skyF + 0.3 * sunF) * (0.82 + 0.36 * big);
