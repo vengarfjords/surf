@@ -690,7 +690,7 @@ export class WaveField {
       const d = this.detail;
       if (d.churnOn && (roller.churn > 0.001 || roller.h > 0)) {
         const cn = d.churnAt(x, z, _churn);
-        const ca = Math.min(d.churnSize * 2 * A, d.churnMax) * roller.churn + 0.3 * roller.h;
+        const ca = Math.min(d.churnSize * 2 * A, d.churnMax) * roller.churn + Math.min(0.12 * roller.h, 0.6);
         churnH = ca * cn.n;
         h += churnH;
         dhdx += ca * cn.dx;

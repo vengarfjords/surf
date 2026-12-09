@@ -573,6 +573,11 @@ export const TUNING = {
     // roughen and smooth the sea in turn (gustAmount). Churn: the boils and
     // lumps of broken water, churnSize times the wave height high, at most
     // churnMax metres, in the roller and over the back of the bore.
+    // Whitewater with volume (whitewater.js): foam clots standing out of
+    // the rollers and fresh foam, and spray thrown up off them.
+    whitewater: true,
+    whitewaterCount: 14000,
+    whitewaterSize: 1,
     surfaceChop: true,
     chopSlope: 0.15,
     chopSharpness: 0.3,
@@ -580,8 +585,8 @@ export const TUNING = {
     gusts: true,
     gustAmount: 0.55,
     churn: true,
-    churnSize: 0.07,
-    churnMax: 1.1,
+    churnSize: 0.05,
+    churnMax: 0.6,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
     // Local nonlinear shallow-water solver over the surf bank. The domain is
@@ -940,6 +945,9 @@ export const TUNE_CONTROLS = [
   { path: "water.roller", label: "whitewater roller", type: "toggle" },
   { path: "water.rollerSize", label: "roller thickness (x H)", min: 0, max: 0.8, step: 0.01 },
   { path: "water.splashSize", label: "splash-up height (x H)", min: 0, max: 1.2, step: 0.01 },
+  { path: "water.whitewater", label: "whitewater clots and spray", type: "toggle" },
+  { path: "water.whitewaterCount", label: "whitewater particles", min: 0, max: 14000, step: 500 },
+  { path: "water.whitewaterSize", label: "whitewater clot size", min: 0.3, max: 2.5, step: 0.05 },
   { path: "water.surfaceChop", label: "wind chop (geometry)", type: "toggle" },
   { path: "water.chopSlope", label: "chop steepness", min: 0, max: 0.3, step: 0.005 },
   { path: "water.gusts", label: "wind gust patches", type: "toggle" },

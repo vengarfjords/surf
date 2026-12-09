@@ -10,6 +10,7 @@ import { makeBathymetry } from "./water/bathymetry.js";
 import { BreakerContact, BreakerLips } from "./water/breaker.js";
 import { MAX_WAVES, probeFragmentShader, waterVertexShader } from "./water/shaders.js";
 import { CHOP_COUNT, CHURN_COUNT } from "./water/detail.js";
+import { Whitewater } from "./water/whitewater.js";
 import { glslSky } from "./atmosphere.js";
 
 const FULLSCREEN_VERT = /* glsl */ `
@@ -405,6 +406,7 @@ export class Ocean {
     this.camLipContact = new BreakerContact(this.lips.probe);
     // Whitewater and the foam it leaves, simulated around the camera.
     this.foamSim = new FoamSim(renderer, this);
+    this.whitewater = new Whitewater(this);
     // The CPU field holds its whitewater roller back under a lip still in
     // the air, as the sea's vertex shader does from the breaker columns.
     this.water.rollerGate = (x, z, g) => {
@@ -414,6 +416,7 @@ export class Ocean {
     };
     this._lipSheet = {};
     this.scene.add(this.lips.mesh);
+    this.scene.add(this.whitewater.mesh);
 
     this.probeTarget = new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.UnsignedByteType,
@@ -1875,6 +1878,7 @@ export class Ocean {
     this.water.lastUniformMs = performance.now() - waveStart;
     this.lips.update(camera);
     this.foamSim.update(dt, camera);
+    this.whitewater.update(camera);
     u.uDebugCrest.value = TUNING.debug.crestOverlay ? 1 : 0;
     u.uDebugSlope.value = TUNING.debug.slopeOverlay ? 1 : 0;
     u.uDebugFoam.value = TUNING.debug.foamOverlay ? 1 : 0;

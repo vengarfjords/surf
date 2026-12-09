@@ -93,8 +93,10 @@ export class SurfaceDetail {
     // they are a field of lumps with no visible direction or period.
     const lens = [9.5, 7.1, 5.3, 4.1, 3.2, 2.6];
     const boil = [0.55, 0.8, 1.05, 1.35, 1.7, 2.1];
+    // Weighted toward the broader lumps (lambda^1.5), so the slopes stay
+    // those of heaving water, not spikes.
     let wsum = 0;
-    for (let i = 0; i < CHURN_COUNT; i++) wsum += lens[i];
+    for (let i = 0; i < CHURN_COUNT; i++) wsum += Math.pow(lens[i], 1.5);
     const adv = (peakPhaseSpeed || 10) * 0.25;
     this.advX = peakDirX * adv;
     this.advZ = peakDirZ * adv;
@@ -104,13 +106,13 @@ export class SurfaceDetail {
       this.ckx[i] = k * Math.cos(ang);
       this.ckz[i] = k * Math.sin(ang);
       // Normalised so the sum spans about -1..1.
-      this.cw[i] = (lens[i] / wsum) * 1.6;
+      this.cw[i] = (Math.pow(lens[i], 1.5) / wsum) * 1.6;
       // Carried with the bore, and boiling in place.
       this.comega[i] = this.ckx[i] * this.advX + this.ckz[i] * this.advZ + boil[i];
       this.cphase0[i] = rand() * TAU;
     }
-    this.churnSize = cfg.churnSize ?? 0.07;
-    this.churnMax = cfg.churnMax ?? 1.1;
+    this.churnSize = cfg.churnSize ?? 0.05;
+    this.churnMax = cfg.churnMax ?? 0.6;
     this.churnOn = cfg.churn !== false;
     this.gustOn = cfg.gusts !== false;
     this.gustAmount = cfg.gustAmount ?? 0.55;

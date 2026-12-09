@@ -656,7 +656,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
         // Broken water heaves in boils and lumps (detail.js churn).
         if (uGustPhase.w > 0.5 && (churnW > 0.001 || ro.x > 0.0)) {
           vec3 cn = churnAt(xzA);
-          float ca = (min(uChopWind.z * 2.0 * envelope, uChopWind.w) * churnW + 0.3 * ro.x)
+          float ca = (min(uChopWind.z * 2.0 * envelope, uChopWind.w) * churnW + min(0.12 * ro.x, 0.6))
             * (1.0 - smoothstep(uChopCfg.z * 0.6, uChopCfg.z * 1.2, length(position.xz)));
           h += ca * cn.x;
           dhdx += ca * cn.y;

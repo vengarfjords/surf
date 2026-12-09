@@ -93,8 +93,10 @@ const sourceFragmentShader = /* glsl */ `
   precision highp float;
   varying vec3 vRoller;
   varying float vDepth;
+  varying vec3 vWorld;
   void main() {
-    gl_FragColor = vec4(vRoller.x, vRoller.z, vDepth, 1.0);
+    // Alpha: the surface height there (whitewater.js stands its clots on it).
+    gl_FragColor = vec4(vRoller.x, vRoller.z, vDepth, vWorld.y);
   }
 `;
 
