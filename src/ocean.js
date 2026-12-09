@@ -592,6 +592,7 @@ export class Ocean {
         varying vec2 vLipUV;
         varying float vLipUnroll;
         varying float vLipRoot;
+        varying float vLipTear;
         varying vec2 vTube;
         varying vec3 vRoller;
         // (churn weight, gust) from the vertex shader (detail.js).
@@ -851,12 +852,19 @@ export class Ocean {
           float lipEdge = 0.0;
           #ifdef LIP_SURFACE
           if (vLipRoot > 0.6) {
+            // Measured in metres back from the tip (the arc's length comes
+            // from the sheet coordinate), so the fringe is the same on a
+            // small lip and a huge one: shallow scallops several metres
+            // across with fingers a metre wide in them, never deep square
+            // notches.
+            float arcLen = vLipUV.y / max(0.05, vLip.w > 0.0 ? vLipRoot : 2.0 - vLipRoot);
+            float back = (1.0 - vLipRoot) * arcLen;
             float tl = vLipUV.x;
-            float tn = vnoise(vec2(tl * 0.16, uTime * 0.25) + 1.7) * 0.65
-              + vnoise(vec2(tl * 0.45, uTime * 0.5) + 7.3) * 0.35;
-            float cut = 1.02 - 0.2 * smoothstep(0.3, 0.75, tn);
-            if (vLipRoot > cut) discard;
-            lipEdge = smoothstep(cut - 0.08, cut, vLipRoot);
+            float tnLow = vnoise(vec2(tl * 0.12, uTime * 0.2) + 1.7);
+            float tnFine = vnoise(vec2(tl * 0.9, uTime * 0.6) + 7.3) * 0.7 + vnoise(vec2(tl * 2.3, uTime * 1.1) + 3.1) * 0.3;
+            float depth = vLipTear * (0.3 + 2.0 * tnLow + 1.4 * tnFine * tnFine);
+            if (back < depth - 0.3) discard;
+            lipEdge = 1.0 - smoothstep(depth - 0.3, depth + 1.5, back);
           }
           #endif
           float vFacePhase = atan(vFacePhaseCS.y, vFacePhaseCS.x);

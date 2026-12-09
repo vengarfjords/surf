@@ -1097,6 +1097,7 @@ function lipVertexShader(rows) {
   varying vec2 vLipUV;
   varying float vLipUnroll;
   varying float vLipRoot;
+  varying float vLipTear;
   varying vec2 vTube;
   varying vec3 vRoller;
   varying vec2 vFoamSim;
@@ -1149,6 +1150,7 @@ function lipVertexShader(rows) {
     vDetail = vec2(0.0, 1.0);
     vLipUnroll = 0.0;
     vLipRoot = 0.0;
+    vLipTear = 0.0;
     vBreak = 0.0;
     vBreakZone = 0.0;
     vFacePhaseCS = vec2(1.0, 0.0);
@@ -1277,8 +1279,12 @@ function lipVertexShader(rows) {
     }
     // On the sheet this carries how far along the curl a point is (0 at the
     // root, 1 at the tip), which tears the tip into tongues.
-    // Once the lip has landed its tip is inside the crash: no tongues.
-    vLipRoot = tau * smoothstep(0.3, 0.7, throwF) * (1.0 - smoothstep(1.0, 1.15, c.stage));
+    vLipRoot = tau;
+    // How deep the tip is torn: not while the lip is young, and less once
+    // it is down inside the crash. Kept apart from tau, and eased over a
+    // wide range of stages, so that neighbouring columns at different
+    // stages never show a step in the edge.
+    vLipTear = smoothstep(0.3, 0.7, throwF) * (1.0 - 0.6 * smoothstep(1.0, 1.8, c.stage));
     gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.0);
   }
 `;

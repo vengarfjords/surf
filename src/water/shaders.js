@@ -447,6 +447,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     // 1 on the face's top between the crest and the tube wall's start,
     // which lies inside a lip's root (brkPush).
     varying float vLipRoot;
+    varying float vLipTear;
     // Under a breaker's curl: how much of the sky it hides (x) and how
     // clean the face below a pitching lip stays (y).
     varying vec2 vTube;
@@ -845,6 +846,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       vLipUV = vec2(0.0);
       vLipUnroll = 0.0;
       vLipRoot = 0.0;
+      vLipTear = 0.0;
 
       // The breaker columns (breaker.js) over this point: inside a tube the
       // curl overhead hides most of the sky, and the face under a lip that
