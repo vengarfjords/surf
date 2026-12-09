@@ -622,7 +622,7 @@ export class BreakerContact {
     out.gate = Math.min(out.gate, 1 - Math.min(1, amp * 1.6) * mix(0.6, 1, lip.plunge) * (1 - smoothstep(1.2, 1.8, lip.stage)));
     out.splash = Math.max(
       out.splash,
-      amp * lip.plunge * smoothstep(0.9, 1.15, lip.stage) * (1 - smoothstep(1.3, 1.9, lip.stage)),
+      amp * lip.plunge * smoothstep(1.0, 1.2, lip.stage) * (1 - smoothstep(1.4, 2.0, lip.stage)),
     );
     return out;
   }
@@ -1196,7 +1196,7 @@ function lipVertexShader(rows) {
     float collapse = smoothstep(0.85, 1.5, c.stage);
     // Foam: the tumbling tip, the feathered crest it left, and all of it as
     // the tube collapses. Spilling breakers are white almost at once.
-    float tipFoam = smoothstep(0.55, 1.0, tau) * (0.35 + 0.65 * throwF);
+    float tipFoam = smoothstep(0.78, 1.0, tau) * (0.3 + 0.7 * throwF);
     float rootFoam = (1.0 - smoothstep(0.0, 0.18, tau)) * 0.35 * (side > 0.0 ? 1.0 : 0.3);
     float spill = 1.0 - c.plunge;
     float foam = clamp(max(max(tipFoam, rootFoam), collapse) + spill * spill * 0.6, 0.0, 1.0);
@@ -1244,8 +1244,10 @@ function lipVertexShader(rows) {
     // sheet takes the sea's shading, so the crest has no line along it.
     if (side > 0.0) lipness = smoothstep(0.02, 0.25, tau);
     vLip = vec4(lipness, glow * lipness, foam * lipness, side);
-    // Where it hands over to the sea, the sea's own crest height.
-    vCrest = mix(clamp(P.y / max(0.25, uMaxCrest), -1.0, 1.0), 0.35, lipness);
+    // The sheet is the crest's water thrown forward: it keeps the crest's
+    // shade all the way to the tip (the sea's own height where it hands
+    // over at the back wall).
+    vCrest = mix(clamp(P.y / max(0.25, uMaxCrest), -1.0, 1.0), clamp(c.crest.y / max(0.25, uMaxCrest), -1.0, 1.0), lipness);
     // Along the crest in world metres (the window's columns are snapped to
     // their spacing, so the foam does not slide as the camera moves).
     vLipUV = vec2(uBrkWindow.x + float(j) * uBrkWindow.y, (side > 0.0 ? tau : 2.0 - tau) * arcLen);
@@ -1264,6 +1266,9 @@ function lipVertexShader(rows) {
         vLipUnroll = -(tau - tauQ) * arcLen - (xP - dot(PQ.xz - c.crest.xz, gS));
       }
     }
+    // On the sheet this carries how far along the curl a point is (0 at the
+    // root, 1 at the tip), which tears the tip into tongues.
+    vLipRoot = tau * smoothstep(0.3, 0.7, throwF) * (1.0 - smoothstep(1.3, 2.0, c.stage));
     gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.0);
   }
 `;

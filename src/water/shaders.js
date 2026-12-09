@@ -215,7 +215,7 @@ vec2 brkRollerGate(vec2 xz, vec2 S) {
       // While the lip is up it is the crest: no roller may stand up through
       // its root until it has landed and the splash-up has taken over.
       g.x = min(g.x, 1.0 - min(1.0, t0.w * 1.6) * mix(0.6, 1.0, plunge) * (1.0 - smoothstep(1.2, 1.8, t1.w)));
-      g.y = max(g.y, t0.w * plunge * smoothstep(0.9, 1.15, t1.w) * (1.0 - smoothstep(1.3, 1.9, t1.w)));
+      g.y = max(g.y, t0.w * plunge * smoothstep(1.0, 1.2, t1.w) * (1.0 - smoothstep(1.4, 2.0, t1.w)));
     }
     acc += (side == 0 ? 1.0 - fj : fj) * g;
   }

@@ -841,6 +841,20 @@ export class Ocean {
           #ifndef LIP_SURFACE
           if (vLipRoot > 0.5) discard;
           #endif
+          // A pitching lip is not a clean sheet with an edge: its tip tears
+          // into tongues and fingers of water a few metres long that turn to
+          // spray, so the curl has no rim around it.
+          float lipEdge = 0.0;
+          #ifdef LIP_SURFACE
+          if (vLipRoot > 0.6) {
+            float tl = vLipUV.x;
+            float tn = vnoise(vec2(tl * 0.16, uTime * 0.25) + 1.7) * 0.65
+              + vnoise(vec2(tl * 0.45, uTime * 0.5) + 7.3) * 0.35;
+            float cut = 1.02 - 0.2 * smoothstep(0.3, 0.75, tn);
+            if (vLipRoot > cut) discard;
+            lipEdge = smoothstep(cut - 0.08, cut, vLipRoot);
+          }
+          #endif
           float vFacePhase = atan(vFacePhaseCS.y, vFacePhaseCS.x);
           #ifdef LIP_SURFACE
           gSoftDown = 1.0;
@@ -887,8 +901,10 @@ export class Ocean {
           #endif
           float microHeight = detailHeight(surfP, vDistance);
           vec3 microN = normalize(vec3(n.x + detail.x, n.y, n.z + detail.y));
-          // A lip is smooth, fast water: no wind ripples on it, but long
-          // glassy flow lines running down the sheet from the crest.
+          // A lip is the wave's own water thrown forward: it keeps the sea's
+          // ripples (laid on the unrolled sheet, so they run on from the
+          // back of the wave), smoothed a little and stretched by long flow
+          // lines running down the sheet from the crest.
           #ifdef LIP_SURFACE
           if (vLip.x > 0.0) {
             vec3 lc = normalize(vec3(-uPeakKz, 0.0, uPeakKx));
@@ -901,12 +917,17 @@ export class Ocean {
             float h0 = vnoise(vec2(lw * 0.6, lu.y * 0.07 - t));
             float hx = vnoise(vec2(lw * 0.6 + 0.25, lu.y * 0.07 - t));
             float hy = vnoise(vec2(lw * 0.6, lu.y * 0.07 - t + 0.25));
-            vec2 g = vec2(hx - h0, hy - h0) * vec2(1.3, 0.5);
-            // Toward the tube's back wall the sea's own ripples take over.
-            microN = normalize(mix(microN, normalize(n + lc * g.x + ls * g.y), vLip.x));
+            vec2 g = vec2(hx - h0, hy - h0) * vec2(0.8, 0.3);
+            vec3 rip = microN - n;
+            microN = normalize(n + rip * (1.0 - 0.35 * vLip.x) + (lc * g.x + ls * g.y) * vLip.x);
           }
           #endif
+          // The sea's normal always points up; a lip's outside turns over
+          // and faces down toward the water it is falling on, and must be
+          // lit and mirror like that, not as if it faced the sky.
+          #ifndef LIP_SURFACE
           if (microN.y < 0.0) microN = -microN;
+          #endif
 
           float distFilter = smoothstep(900.0, 5200.0, vDistance);
           microN = normalize(mix(microN, n, distFilter * 0.6));
@@ -1072,10 +1093,13 @@ export class Ocean {
             float lux = lu.x + (vnoise(vec2(lu.x * 0.09, lu.y * 0.05) + 4.0) - 0.5) * 6.0;
             float lineN = vnoise(vec2(lux * 0.55, lu.y * 0.05 - uTime * 0.25) + 3.7);
             lineN = lineN * 0.65 + vnoise(vec2(lux * 1.7, lu.y * 0.12 - uTime * 0.4) + 9.1) * 0.35;
-            float lines = smoothstep(0.55, 0.85, lineN);
+            // Faint streaks only: bright bands read as ribs on a shell.
+            float lines = smoothstep(0.62, 0.9, lineN) * 0.12;
             float blot = fbm2(vec2(lu.x * 0.21, lu.y * 0.16 - uTime * 0.3) + 1.3);
-            float lipFoam = clamp(vLip.z * (0.55 + 0.9 * blot) + lines * 0.45 * (0.3 + vLip.z), 0.0, 1.2);
-            foam = max(foam, lipFoam * lipSheet);
+            float shred = vnoise(vec2(lux * 0.8, lu.y * 0.35 - uTime * 0.6) + 2.3);
+            // The tip tears into tongues and holes, never an even white rim.
+            float lipFoam = clamp(smoothstep(0.15, 0.65, vLip.z * (0.35 + 0.9 * blot + 0.5 * shred)) * 1.1 + lines, 0.0, 1.2);
+            foam = max(foam, max(lipFoam, lipEdge * 0.7) * lipSheet);
             aeration = max(aeration, vLip.z * 0.35 * lipSheet);
           }
 
@@ -1213,7 +1237,7 @@ export class Ocean {
             vec3 horizon = skyHorizonColor(viewFlat, uSunDir);
 
             // Diffuse light under the overcast: mostly sky, a little sun.
-            float skyLight = 0.62 + 0.38 * microN.y;
+            float skyLight = max(0.3, 0.62 + 0.38 * microN.y);
             vec3 ambient = mix(SKY_HORIZON_AWAY, SKY_MID, 0.5) * skyLight;
             // Inside a tube the curl overhead hides most of the sky.
             ambient *= 1.0 - 0.5 * vTube.x;
@@ -1242,6 +1266,13 @@ export class Ocean {
             float towardSun = pow(clamp(dot(-view, uSunDir) * 0.5 + 0.5, 0.0, 1.0), 3.0);
             float sss = thin * (0.35 + faceView * 1.3 + towardSun * 0.8);
             sss += faceView * 0.26;
+            #ifdef LIP_SURFACE
+            // The lip is the crest's water and is lit as the crest is: the
+            // light through the thin curtain is added below, scaled by how
+            // thin it is, so the sheet is not twice as bright as the face it
+            // is thrown from.
+            sss *= 0.5;
+            #endif
             // In milky water the light coming through a crest is the same
             // pale green as the body, only brighter, never a neon teal.
             vec3 sssColor = mix(uTopColor * vec3(0.85, 1.05, 0.95), uMilkColor * 1.2, uSeaLook.x * 0.95);
@@ -1250,7 +1281,7 @@ export class Ocean {
             // from the sky behind it: the glowing green curtain of a tube.
             if (vLip.x > 0.0) {
               float through = vLip.y * (0.55 + 0.45 * towardSun) * (0.6 + 0.4 * microHeight);
-              body += sssColor * through * 0.55 * vLip.x;
+              body += sssColor * through * 0.3 * vLip.x;
             }
             // Wave-face legibility from the sun side.
             vec2 sunFlat = normalize(uSunDir.xz);
@@ -1310,6 +1341,10 @@ export class Ocean {
             float inTrough = 1.0 - smoothstep(-0.55, 0.35, vCrest);
             float blocked = lowRefl * inTrough * uTroughShade * (1.0 - foamCover);
             vec3 nextFace = milk * 0.62 * ambient * uSeaLook.y;
+            #ifdef LIP_SURFACE
+            // Where the curl faces down it mirrors the sea under it.
+            sky = mix(sky, nextFace, smoothstep(0.08, -0.2, refl.y));
+            #endif
             sky = mix(sky, nextFace, blocked);
             // The inside of a curl mirrors the face across the tube, not
             // the sky, and sees little of the sky itself.
