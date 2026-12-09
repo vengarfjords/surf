@@ -555,6 +555,17 @@ export const TUNING = {
     roller: true,
     rollerSize: 0.45,
     splashSize: 0.45,
+    // Whitewater foam simulated around the camera (foamsim.js): made where
+    // rollers and splash-ups are (foamSource), carried with the bore and
+    // the surface drift (foamDrift m/s down the wind, foamEddies m/s of
+    // swirl), its dense fresh foam lasting foamFreshLife seconds and the
+    // thin sheet it leaves foamResidualLife seconds.
+    foamSim: true,
+    foamSource: 1.2,
+    foamDrift: 0.6,
+    foamEddies: 0.9,
+    foamFreshLife: 4,
+    foamResidualLife: 45,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
     // Local nonlinear shallow-water solver over the surf bank. The domain is
@@ -913,6 +924,11 @@ export const TUNE_CONTROLS = [
   { path: "water.roller", label: "whitewater roller", type: "toggle" },
   { path: "water.rollerSize", label: "roller thickness (x H)", min: 0, max: 0.8, step: 0.01 },
   { path: "water.splashSize", label: "splash-up height (x H)", min: 0, max: 1.2, step: 0.01 },
+  { path: "water.foamSim", label: "simulated whitewater foam", type: "toggle" },
+  { path: "water.foamSource", label: "foam made per second", min: 0, max: 4, step: 0.05 },
+  { path: "water.foamFreshLife", label: "fresh foam life (s)", min: 0.5, max: 15, step: 0.5 },
+  { path: "water.foamResidualLife", label: "spent foam life (s)", min: 5, max: 180, step: 5 },
+  { path: "water.foamEddies", label: "foam eddies (m/s)", min: 0, max: 3, step: 0.05 },
   { path: "water.tubePlungeLow", label: "plunging from (Iribarren)", min: 0, max: 1, step: 0.01 },
   { path: "water.lipSprayRate", label: "lip spray rate", min: 0, max: 120, step: 1 },
   { path: "water.aerationAmount", label: "aeration", min: 0, max: 1, step: 0.01 },

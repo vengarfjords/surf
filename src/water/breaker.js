@@ -1063,6 +1063,7 @@ function lipVertexShader(rows) {
   varying vec2 vLipUV;
   varying vec2 vTube;
   varying vec3 vRoller;
+  varying vec2 vFoamSim;
 
   const float MO = ${mo.toFixed(1)};
 
@@ -1106,6 +1107,7 @@ function lipVertexShader(rows) {
     vLipUV = vec2(0.0);
     vTube = vec2(0.0);
     vRoller = vec3(0.0);
+    vFoamSim = vec2(0.0);
     vBreak = 0.0;
     vBreakZone = 0.0;
     vFacePhaseCS = vec2(1.0, 0.0);

@@ -5,6 +5,7 @@ import { OceanRipples, RIPPLE_CASCADES } from "./ripples.js";
 import { WaveField } from "./water/field.js";
 import { SurfSolver } from "./water/solver.js";
 import { FoamField } from "./water/foam.js";
+import { FoamSim } from "./water/foamsim.js";
 import { makeBathymetry } from "./water/bathymetry.js";
 import { BreakerContact, BreakerLips } from "./water/breaker.js";
 import { MAX_WAVES, probeFragmentShader, waterVertexShader } from "./water/shaders.js";
@@ -396,6 +397,8 @@ export class Ocean {
     // The same around the camera, so that inside a tube's air pocket it is
     // not taken to be under water.
     this.camLipContact = new BreakerContact(this.lips.probe);
+    // Whitewater and the foam it leaves, simulated around the camera.
+    this.foamSim = new FoamSim(renderer, this);
     // The CPU field holds its whitewater roller back under a lip still in
     // the air, as the sea's vertex shader does from the breaker columns.
     this.water.rollerGate = (x, z, g) => {
@@ -576,6 +579,8 @@ export class Ocean {
         varying vec2 vLipUV;
         varying vec2 vTube;
         varying vec3 vRoller;
+        varying vec2 vFoamSim;
+        uniform vec4 uFoamSimView;
 
         ${glslNoise}
         ${glslFog}
@@ -951,6 +956,9 @@ export class Ocean {
           // one comes through. age is 0 just behind a crest, 1 at the next.
           float foamAge = vFacePhase < 0.0 ? -vFacePhase / 6.2832 : 1.0 - vFacePhase / 6.2832;
           float residual = smoothstep(0.35, 0.9, vBreakZone) * (1.0 - 0.65 * foamAge);
+          // With the foam simulation on, the foam a bore leaves is its own
+          // (foamsim.js), not drawn from where bores tend to be.
+          if (uFoamSimView.w > 0.5) residual = 0.0;
           // Rafts and patches tens of metres across, not lined up with the wind.
           // (Only inside a surf zone: elsewhere residual is zero.)
           if (residual > 0.0) {
@@ -1027,6 +1035,16 @@ export class Ocean {
           float rollerWW = 0.0;
           #ifndef LIP_SURFACE
           rollerWW = clamp(vRoller.x * 1.25 + vRoller.z, 0.0, 1.4);
+          // Simulated foam: fresh whitewater dropped behind a bore is a
+          // churned heap too; the residual sheet is torn into patches and
+          // lace by the foam pattern below.
+          if (vFoamSim.x + vFoamSim.y > 0.002) {
+            float simFresh = smoothstep(0.08, 0.9, vFoamSim.x);
+            float simRes = smoothstep(0.03, 0.9, vFoamSim.y);
+            if (vLip.x < 0.5) wake.y = max(wake.y, simFresh * 1.1);
+            foam = max(foam, max(simFresh, simRes * 0.8));
+            aeration = max(aeration, simFresh * 0.6);
+          }
           #endif
           if (rollerWW > 0.0) {
             wake.y = max(wake.y, rollerWW);
@@ -1780,6 +1798,7 @@ export class Ocean {
     this.updateWaveUniforms();
     this.water.lastUniformMs = performance.now() - waveStart;
     this.lips.update(camera);
+    this.foamSim.update(dt, camera);
     u.uDebugCrest.value = TUNING.debug.crestOverlay ? 1 : 0;
     u.uDebugSlope.value = TUNING.debug.slopeOverlay ? 1 : 0;
     u.uDebugFoam.value = TUNING.debug.foamOverlay ? 1 : 0;

@@ -380,6 +380,10 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     uniform float uBrkOn;
     uniform vec4 uRoller;
     uniform float uTime;
+    // Simulated foam (foamsim.js) in parameter space: fresh, residual.
+    uniform sampler2D uFoamSim;
+    uniform vec4 uFoamSimView;
+    varying vec2 vFoamSim;
     // Whitewater roller on the front of a broken wave: cover (0..1),
     // thickness in metres, splash-up cover.
     varying vec3 vRoller;
@@ -682,6 +686,22 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
 
       vec4 mv = viewMatrix * vec4(world, 1.0);
       gl_Position = projectionMatrix * mv;
+
+      // The simulated foam at this vertex's own parameter point, so it moves
+      // to and fro with the water under it.
+      vFoamSim = vec2(0.0);
+      if (uFoamSimView.w > 0.5) {
+        vec2 fuv = (base.xz - uFoamSimView.xy) / uFoamSimView.z + 0.5;
+        if (fuv.x > 0.0 && fuv.x < 1.0 && fuv.y > 0.0 && fuv.y < 1.0) {
+          float edge = min(min(fuv.x, 1.0 - fuv.x), min(fuv.y, 1.0 - fuv.y));
+          vFoamSim = texture2D(uFoamSim, fuv).rg * smoothstep(0.0, 0.06, edge);
+        }
+      }
+      #ifdef FOAM_SOURCE
+      // The foam simulation's source pass draws the sea at its parameter
+      // positions, seen from straight above.
+      gl_Position = projectionMatrix * viewMatrix * vec4(base.x, 0.0, base.z, 1.0);
+      #endif
 
       vWorld = world;
       vNormalW = n;
