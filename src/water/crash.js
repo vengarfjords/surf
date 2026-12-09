@@ -20,7 +20,7 @@ import { WHITEWATER_FRAG } from "./whitewater.js";
  * into a bore.
  */
 
-const PER_COLUMN = 18;
+const PER_COLUMN = 24;
 
 const VERT = /* glsl */ `
   precision highp float;
@@ -81,20 +81,27 @@ const VERT = /* glsl */ `
       vec4 t0 = texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS}), 0);
       if (t0.w < 0.12) continue;
       vec4 t1 = texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS} + 1), 0);
-      if (t1.w < 0.9 || t1.w > 2.3) continue;
+      if (t1.w < 0.25 || t1.w > 2.3) continue;
       float sc = hash11(float(k) * 7.7 + cyc * 1.3 + aSeed.z * 31.0);
       if (sc > best) { best = sc; pick = k; }
     }
-    if (pick < 0) { hide(); return; }
-    BrkCol c = brkFetch(j, pick);
+    if (pick < 0) { hide(); return; }    BrkCol c = brkFetch(j, pick);
+    float kindR = aSeed.w;
+    bool feather = kindR >= 0.82;
+    // Crash, from the impact on: its strength, and the phase of the crash
+    // (stage past landing) that drives the splash-up cycles.
     float crash = smoothstep(0.92, 1.08, c.stage) * (1.0 - smoothstep(1.6, 2.3, c.stage))
       * smoothstep(0.12, 0.5, c.amp) * mix(0.35, 1.0, c.plunge);
-    if (crash < 0.01) { hide(); return; }
+    // Spray torn off the lip while it is in the air.
+    float pitch = smoothstep(0.3, 0.6, c.stage) * (1.0 - smoothstep(1.0, 1.3, c.stage)) * smoothstep(0.2, 0.6, c.amp);
+    if ((feather ? pitch : crash) < 0.01) { hide(); return; }
 
     vec2 S = uWave.xy;
     vec2 C = vec2(-S.y, S.x);
     float H = c.H * c.amp;
-    // Where the lip comes down: the tip of the sheet at full throw.
+    // Where the lip comes down: the tip of the sheet at full throw (in
+    // lab plunging breakers the jet lands 0.7 to 0.9 H ahead of the crest
+    // and 0.6 to 0.8 H below it; the sheet's shape puts it there).
     BrkShape s = brkShape(c);
     vec2 nn;
     vec2 q = brkSheet(s, BRK_THETA, 1.0, nn);
@@ -108,59 +115,88 @@ const VERT = /* glsl */ `
     }
     float lat = (h1 - 0.5) * uBrkWindow.y * 1.3;
     float ta = age * T;
-    // The bore runs on at about the wave's speed; what is thrown up lags it.
     float cW = uWave.z;
-    float kindR = aSeed.w;
+    // The jet's impact throws up a splash-up, which falls and throws up
+    // another, smaller one further ahead: about three cycles before the
+    // crash settles into a rolling bore (Erinin et al.). As a lip peels
+    // along the crest these pulses run along the wave with it.
+    float u = clamp(c.stage - 1.0, 0.0, 1.4);
+    float g1 = exp(-pow((u - 0.12) / 0.13, 2.0));
+    float g2 = exp(-pow((u - 0.48) / 0.14, 2.0));
+    float g3 = exp(-pow((u - 0.85) / 0.16, 2.0));
+    float pulse = g1 + 0.65 * g2 + 0.4 * g3;
+    float ahead = (0.1 * g1 + 0.35 * g2 + 0.6 * g3) / max(0.05, pulse) * H;
     float kind;
     float size;
+    // Spray streams: drawn stretched along its flight, not as puffs.
+    float stretch = 1.0;
     vec3 center;
     float life = smoothstep(0.0, 0.15, age) * (1.0 - smoothstep(0.6, 1.0, age));
-    if (kindR < 0.55) {
-      // The boiling mass: lumps a few metres across, heaped highest just
-      // ahead of where the lip lands, billowing up and rolling forward.
+    if (kindR < 0.45) {
+      // The boiling mass: a heap of whitewater standing up from where the
+      // lip lands, as tall as most of the wave in the first splash-up and
+      // settling into a bore about a third of it, rolling forward.
       kind = 0.0;
-      float along = (h2 - 0.3) * H * 0.9 + age * H * 0.12;
-      float heap = exp(-pow(along / (0.55 * H), 2.0));
+      float along = ahead + (h2 - 0.35) * H * 0.8 + age * H * 0.15;
+      float prof = exp(-pow((along - ahead) / (0.5 * H), 2.0));
+      float heapH = H * (0.28 + 0.5 * pulse) * prof;
       float billow = sin(3.14159 * min(1.0, age * 1.2));
-      size = H * mix(0.05, 0.14, h3 * h3) * (0.75 + 0.6 * age) * uWWind.z;
-      float up = H * (0.05 + 0.3 * heap * (0.4 + 0.6 * h4)) * (0.5 + 0.5 * billow);
+      float up = heapH * pow(h4, 0.7) * (0.6 + 0.4 * billow);
+      size = H * mix(0.05, 0.14, h3 * h3) * (0.75 + 0.6 * age) * (0.8 + 0.4 * pulse) * uWWind.z;
       center = vec3(land.x + S.x * along + C.x * lat, surf + up, land.y + S.y * along + C.y * lat);
       vAlpha = life * crash * 0.95;
-      vShade = clamp(up / max(1.0, H * 0.3) + 0.25, 0.0, 1.0);
-    } else if (kindR < 0.85) {
-      // Plumes of spray thrown up out of the crash, slowed by the air.
+      vShade = clamp(up / max(1.0, heapH) * 0.75 + 0.3, 0.0, 1.0);
+    } else if (kindR < 0.7) {
+      // Plumes of spray thrown up out of the splash-ups, the first above
+      // the crest, slowed by the air.
       kind = 1.0;
-      float v0 = sqrt(2.0 * 9.81 * H * 0.75) * mix(0.35, 1.0, h3 * (0.5 + 0.5 * h4));
-      float drag = 0.6;
+      float v0 = sqrt(2.0 * 9.81 * H * (0.45 + 0.85 * pulse)) * mix(0.35, 1.0, h3 * (0.5 + 0.5 * h4));
+      float drag = 0.5;
       float ex = (1.0 - exp(-drag * ta)) / drag;
       float rise = max(0.0, v0 * ex - 9.81 * (ta - ex) / drag);
-      float along = (h2 - 0.4) * H * 0.4 - cW * 0.25 * ex;
-      size = H * mix(0.04, 0.1, h2) * (1.0 + 2.2 * age) * uWWind.z;
+      float along = ahead + (h2 - 0.4) * H * 0.45 - cW * 0.2 * ex;
+      size = H * mix(0.03, 0.08, h2) * (1.0 + 2.5 * age) * uWWind.z;
       center = vec3(land.x + S.x * along + C.x * lat, surf + 0.5 + rise, land.y + S.y * along + C.y * lat);
-      center.xz += uWWind.xy * 2.5 * ta;
-      vAlpha = life * crash * 0.45;
-    } else {
+      center.xz += uWWind.xy * 3.0 * ta;
+      vAlpha = life * crash * (0.3 + 0.3 * pulse);
+      stretch = 1.8;
+    } else if (!feather) {
       // Mist: a veil over the whole crash, drifting downwind.
       kind = 1.0;
-      float along = (h2 - 0.45) * H * 1.1;
+      float along = ahead + (h2 - 0.45) * H * 1.1;
       size = H * mix(0.18, 0.35, h3) * (0.8 + 0.6 * age) * uWWind.z;
-      center = vec3(land.x + S.x * along + C.x * lat, surf + H * (0.15 + 0.35 * h4) + 1.5 * ta, land.y + S.y * along + C.y * lat);
+      center = vec3(land.x + S.x * along + C.x * lat, surf + H * (0.15 + 0.55 * h4) + 1.5 * ta, land.y + S.y * along + C.y * lat);
       center.xz += uWWind.xy * 4.0 * ta;
       vAlpha = life * crash * 0.16;
+    } else {
+      // Feathering: spray torn off the top of the lip and off its leading
+      // edge as it is thrown, blown on by the wind and falling.
+      kind = 1.0;
+      float tauF = h2 < 0.5 ? h2 * 0.3 : mix(0.75, 1.0, h2);
+      vec2 qf = brkSheet(s, s.tipA * tauF, 1.0, nn);
+      vec2 base = c.crest.xz + S * qf.x;
+      float y0 = c.crest.y + qf.y;
+      float up0 = mix(1.0, 4.0, h3);
+      float rise = up0 * ta - 4.0 * ta * ta;
+      size = H * mix(0.04, 0.08, h3) * (1.0 + 3.0 * age) * uWWind.z;
+      center = vec3(base.x + C.x * lat, y0 + 0.4 + rise, base.y + C.y * lat);
+      center.xz += (uWWind.xy * 4.0 + S * cW * 0.15) * ta;
+      vAlpha = life * pitch * 0.09;
     }
+
     vKind = kind;
     vDist = length(center - uCamPos);
     vAlpha *= (kind < 0.5 ? smoothstep(3.0, 10.0, vDist) : smoothstep(6.0, 20.0, vDist));
     vAlpha *= 1.0 - smoothstep(520.0, 700.0, vDist);
     if (vAlpha < 0.004) { hide(); return; }
-    float ang = aSeed.y * 6.2831853 + age * (aSeed.x - 0.5) * 1.5;
+    float ang = stretch > 1.0 ? (aSeed.y - 0.5) * 0.3 : aSeed.y * 6.2831853 + age * (aSeed.x - 0.5) * 1.5;
     vec2 cr = vec2(cos(ang), sin(ang));
     vec2 p2 = vec2(position.x * cr.x - position.y * cr.y, position.x * cr.y + position.y * cr.x);
     vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vRight = right * cr.x + up * cr.y;
     vUp = -right * cr.y + up * cr.x;
-    vec3 world = center + (right * p2.x + up * p2.y) * size;
+    vec3 world = center + (right * p2.x / sqrt(stretch) + up * p2.y * stretch) * size;
     vBottom = (world.y - surf) / max(0.1, size);
     gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.0);
   }

@@ -1193,7 +1193,9 @@ function lipVertexShader(rows) {
     n = length(n) > 1e-6 ? normalize(n) : ref;
 
     float throwF = clamp(c.stage, 0.0, 1.0);
-    float collapse = smoothstep(0.85, 1.5, c.stage);
+    // A lip stays clear water until it lands: it is torn up and turns
+    // white only after the impact (Erinin et al. 2023, plunging breakers).
+    float collapse = smoothstep(1.05, 1.7, c.stage);
     // Foam: the tumbling tip, the feathered crest it left, and all of it as
     // the tube collapses. Spilling breakers are white almost at once.
     float tipFoam = smoothstep(0.78, 1.0, tau) * (0.3 + 0.7 * throwF);
