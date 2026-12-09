@@ -11,6 +11,7 @@ import { BreakerContact, BreakerLips } from "./water/breaker.js";
 import { MAX_WAVES, probeFragmentShader, waterVertexShader } from "./water/shaders.js";
 import { CHOP_COUNT, CHURN_COUNT } from "./water/detail.js";
 import { Whitewater } from "./water/whitewater.js";
+import { BreakerCrash } from "./water/crash.js";
 import { glslSky } from "./atmosphere.js";
 
 const FULLSCREEN_VERT = /* glsl */ `
@@ -407,6 +408,8 @@ export class Ocean {
     // Whitewater and the foam it leaves, simulated around the camera.
     this.foamSim = new FoamSim(renderer, this);
     this.whitewater = new Whitewater(this);
+    // The crash of a landed lip: billowing whitewater, spray and mist.
+    this.crash = new BreakerCrash(this);
     // The CPU field holds its whitewater roller back under a lip still in
     // the air, as the sea's vertex shader does from the breaker columns.
     this.water.rollerGate = (x, z, g) => {
@@ -417,6 +420,7 @@ export class Ocean {
     this._lipSheet = {};
     this.scene.add(this.lips.mesh);
     this.scene.add(this.whitewater.mesh);
+    this.scene.add(this.crash.mesh);
 
     this.probeTarget = new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.UnsignedByteType,
@@ -1095,7 +1099,10 @@ export class Ocean {
             lineN = lineN * 0.65 + vnoise(vec2(lux * 1.7, lu.y * 0.12 - uTime * 0.4) + 9.1) * 0.35;
             // Faint streaks only: bright bands read as ribs on a shell.
             float lines = smoothstep(0.62, 0.9, lineN) * 0.12;
-            float blot = fbm2(vec2(lu.x * 0.21, lu.y * 0.16 - uTime * 0.3) + 1.3);
+            // Whitewater on a lip is streaked down the sheet by its flow
+            // (long feathered streaks), not laid on in round patches.
+            float blot = fbm2(vec2(lux * 0.45, lu.y * 0.06 - uTime * 0.3) + 1.3) * 0.7
+              + vnoise(vec2(lux * 1.7, lu.y * 0.2 - uTime * 0.5) + 6.1) * 0.3;
             float shred = vnoise(vec2(lux * 0.8, lu.y * 0.35 - uTime * 0.6) + 2.3);
             // The tip tears into tongues and holes, never an even white rim.
             float lipFoam = clamp(smoothstep(0.15, 0.65, vLip.z * (0.35 + 0.9 * blot + 0.5 * shred)) * 1.1 + lines, 0.0, 1.2);
@@ -1938,6 +1945,7 @@ export class Ocean {
     this.lips.update(camera);
     this.foamSim.update(dt, camera);
     this.whitewater.update(camera);
+    this.crash.update(camera);
     u.uDebugCrest.value = TUNING.debug.crestOverlay ? 1 : 0;
     u.uDebugSlope.value = TUNING.debug.slopeOverlay ? 1 : 0;
     u.uDebugFoam.value = TUNING.debug.foamOverlay ? 1 : 0;

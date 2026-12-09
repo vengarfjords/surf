@@ -41,6 +41,7 @@ const VERT = /* glsl */ `
   varying vec3 vRight;
   varying vec3 vUp;
   varying float vBottom; // height above the water, in particle radii
+  varying float vShade;  // how high in the heap (crash.js), 1 = on top
 
   float hash11(float p) {
     p = fract(p * 0.1031);
@@ -54,6 +55,7 @@ const VERT = /* glsl */ `
   void main() {
     vCorner = position.xy;
     vSeed = aSeed.w;
+    vShade = 1.0;
     if (uWWind.w < 0.5 || uFoamSimView.w < 0.5) { hide(); return; }
     // One life: 1.4 to 3.4 s.
     float T = mix(1.4, 3.4, aSeed.x);
@@ -151,6 +153,7 @@ const FRAG = /* glsl */ `
   varying vec3 vRight;
   varying vec3 vUp;
   varying float vBottom;
+  varying float vShade;
   ${glslNoise}
   ${glslSky}
 
@@ -166,7 +169,14 @@ const FRAG = /* glsl */ `
     float fine = vnoise(np * 11.0 + 2.0) * 0.6 + vnoise(np * 27.0 - 9.0) * 0.4;
     n = mix(n, n * 0.8 + fine * 0.2, 1.0 - smoothstep(10.0, 40.0, vDist));
     float edge = r + (n - 0.5) * (vKind < 0.5 ? 0.55 : 0.8);
+    #ifdef CRASH
+    // The crash is one billowing mass, not a heap of balls: soft lumps
+    // that merge into each other, thinner toward their edges.
+    float shape = vKind < 0.5 ? (1.0 - smoothstep(0.4, 0.95, edge)) * (0.55 + 0.45 * smoothstep(0.25, 0.7, n))
+      : 1.0 - smoothstep(0.1, 1.0, edge);
+    #else
     float shape = vKind < 0.5 ? 1.0 - smoothstep(0.72, 0.92, edge) : 1.0 - smoothstep(0.2, 1.0, edge);
+    #endif
     if (shape < 0.01) discard;
     vec3 toCam = normalize(cross(vRight, vUp));
     // A lumpy ball: a sphere's normal, bumped by the same noise.
@@ -183,6 +193,14 @@ const FRAG = /* glsl */ `
       // greyer in its own shadow and in the hollows of its lumps.
       col = ambient * (0.78 + 0.42 * skyL) + SKY_HORIZON_SUN * 0.08 * sunL;
       col *= 0.85 + 0.25 * n;
+      #ifdef CRASH
+      // Lit from the sky above: the billows' tops are bright, their
+      // undersides and the folds between them grey, and the mass darker
+      // low down, where it is in its own shadow.
+      float fold = smoothstep(0.25, 0.75, n);
+      col = ambient * (0.42 + 0.55 * skyL) * (0.72 + 0.28 * fold) * mix(0.62, 1.0, vShade)
+        + SKY_HORIZON_SUN * 0.06 * sunL;
+      #endif
     } else {
       // Spray and mist: a pale veil, brightest toward the sun.
       vec3 vd = -toCam;
@@ -199,6 +217,8 @@ const FRAG = /* glsl */ `
     gl_FragColor = vec4(col, a);
   }
 `;
+
+export { FRAG as WHITEWATER_FRAG };
 
 export class Whitewater {
   constructor(ocean, count = 14000) {
