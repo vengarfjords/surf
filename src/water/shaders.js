@@ -7,6 +7,8 @@
  * -omega * t, computed once per frame on the CPU, which keeps the shared clock
  * explicit and avoids a second time convention drifting.
  */
+import { CHOP_COUNT, CHURN_COUNT } from "./detail.js";
+
 export const MAX_WAVES = 128;
 // Breaker column layout (breaker.js imports these).
 // 8 crests and 384 columns 2 m apart: lips are drawn out to about 650 m
@@ -138,12 +140,27 @@ vec2 brkWallAt(BrkWall w, float u, out vec2 tang) {
 // The whitewater roller and splash-up on a broken wave's front face
 // (rollerAt in field.js). uRoller = (onset, rollerSize, splashSize, on).
 // Returns (height, d height / ds along travel, roller cover, splash cover).
+// Along-crest strength of breaking (rollerVariation in field.js).
+float rollerVariation(float lat, float time) {
+  return 1.0 + 0.32 * sin(lat * 0.021 + time * 0.03 + 0.6) + 0.22 * sin(lat * 0.057 - time * 0.05 + 2.1);
+}
+// How much churn a point carries (churnWeight in detail.js).
+float churnWeight(float beta, float gate, float phi, float splash) {
+  float u = (phi + 0.3) / 1.6;
+  float zone = smoothstep(-0.1, 0.15, u) * (1.0 - smoothstep(0.95, 1.2, u));
+  float trail = phi < -0.3 ? exp((phi + 0.3) / 0.9) : 0.0;
+  return min(1.0, beta * gate * (zone + 0.75 * trail) + splash);
+}
 vec4 rollerAt(float A, float phi, float rUnbroken, float skewS, float kLocal, float gate, float splash,
-              float lat, float time) {
+              float lat, float time, out float churn) {
   vec4 r = vec4(0.0);
+  churn = 0.0;
   if (uRoller.w < 0.5) return r;
   float H = 2.0 * A;
-  float beta = smoothstep(uRoller.x, uRoller.x + 0.2, rUnbroken) * smoothstep(0.8, 2.5, H);
+  float vary = rollerVariation(lat, time);
+  float onset = uRoller.x - 0.09 * (vary - 1.0);
+  float beta = smoothstep(onset, onset + 0.2, rUnbroken) * smoothstep(0.8, 2.5, H);
+  churn = churnWeight(beta, gate, phi, splash);
   if (beta <= 0.0 && splash <= 0.0) return r;
   float as = asin(min(0.95, skewS));
   float dphids = phi >= 0.0 ? kLocal * 3.14159265 / (3.14159265 - 2.0 * as)
@@ -154,7 +171,7 @@ vec4 rollerAt(float A, float phi, float rUnbroken, float skewS, float kLocal, fl
     float prof = sn * sn * (1.0 - 0.5 * u);
     float dprof = 2.0 * sn * cos(3.14159265 * u) * 3.14159265 * (1.0 - 0.5 * u) - 0.5 * sn * sn;
     float lump = 1.0 + 0.28 * sin(lat * 0.37 + phi * 2.3 - time * 1.9) * sin(lat * 0.21 - phi * 3.1 + time * 1.1 + 1.7);
-    float t = uRoller.y * H * beta * gate;
+    float t = uRoller.y * H * beta * gate * vary;
     r.x = t * prof * lump;
     r.y = t * dprof * lump / 1.6 * dphids;
     r.z = beta * gate * smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.82, 1.0, u));
@@ -235,6 +252,60 @@ vec4 brkPush(BrkWall w, float x, float y, out float weight) {
  * the field the same way. Needs uPhaseField, uPhaseFieldSize, uBathyExtent,
  * uFocusCenter, uMegaA and uMegaB declared before it.
  */
+// Wind chop, gusts and churn (detail.js). Phases arrive wrapped from the CPU.
+export const surfaceDetailGLSL = /* glsl */ `
+uniform vec4 uChopWaves[${CHOP_COUNT}];
+uniform vec4 uChurn[${CHURN_COUNT}];
+// (crest sharpening q, on, fade radius, gust amount or 0)
+uniform vec4 uChopCfg;
+// (wind x, wind z, churn size, churn max)
+uniform vec4 uChopWind;
+// (gust phases 0..2, churn on)
+uniform vec4 uGustPhase;
+
+float gustAt(vec2 p) {
+  if (uChopCfg.w <= 0.0) return 1.0;
+  float s = dot(p, uChopWind.xy);
+  float c = -p.x * uChopWind.y + p.y * uChopWind.x;
+  float g1 = sin(s * 0.017 + uGustPhase.x) * sin(c * 0.023 + uGustPhase.y);
+  float g2 = sin(s * 0.041 + c * 0.019 + uGustPhase.z);
+  return clamp(1.0 + uChopCfg.w * (g1 * 1.1 + g2 * 0.45), 0.3, 1.7);
+}
+
+// Height, slope (xz) and horizontal displacement (xz) of the chop, and its
+// displacement gradients (dxdx, dzdz, dxdz). amp scales it (distance fade).
+void chopAt(vec2 p, float fade, out vec3 hs, out vec2 disp, out vec3 grad) {
+  hs = vec3(0.0);
+  disp = vec2(0.0);
+  grad = vec3(0.0);
+  if (uChopCfg.y < 0.5 || fade <= 0.0) return;
+  float g = gustAt(p) * fade;
+  for (int i = 0; i < ${CHOP_COUNT}; i++) {
+    vec4 w = uChopWaves[i];
+    float arg = w.x * p.x + w.y * p.y + w.w;
+    float s = sin(arg);
+    float c = cos(arg);
+    float a = w.z * g;
+    hs += vec3(a * s, a * w.x * c, a * w.y * c);
+    float ha = a * uChopCfg.x;
+    vec2 dir = w.xy / max(1e-6, length(w.xy));
+    disp += ha * dir * c;
+    grad -= ha * s * vec3(w.x * w.x, w.y * w.y, w.x * w.y);
+  }
+}
+
+// Churn pattern (-1..1) and its gradient.
+vec3 churnAt(vec2 p) {
+  vec3 r = vec3(0.0);
+  for (int i = 0; i < ${CHURN_COUNT}; i++) {
+    vec4 w = uChurn[i];
+    float arg = w.x * p.x + w.y * p.y + w.w;
+    r += w.z * vec3(sin(arg), w.x * cos(arg), w.y * cos(arg));
+  }
+  return r;
+}
+`;
+
 export const waveFunctionsGLSL = /* glsl */ `
 // Manual bilinear over the float depth/phase-delay field, mirroring the
 // CPU's sampleField() texel for texel (float textures are not filterable
@@ -396,6 +467,9 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
 
     ${waveFunctionsGLSL}
     ${breakerShapeGLSL}
+    ${surfaceDetailGLSL}
+    // (churn weight, gust) for the shading.
+    varying vec2 vDetail;
 
     void main() {
       vec3 base = vec3(position.x + uCenter.x, 0.0, position.z + uCenter.y);
@@ -486,6 +560,21 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       float envelope = length(vec2(swellH, slopeAlong));
       float hsLocal = max(0.05, uHs * shoal);
 
+      // Wind chop (detail.js), faded out where the mesh grows too coarse to
+      // draw it; the ripple normals carry it further out.
+      float chopFade = 1.0 - smoothstep(uChopCfg.z * 0.5, uChopCfg.z, length(position.xz));
+      vec3 chopHS; vec2 chopDisp; vec3 chopGrad;
+      chopAt(base.xz, chopFade, chopHS, chopDisp, chopGrad);
+      h += chopHS.x;
+      dhdx += chopHS.y;
+      dhdz += chopHS.z;
+      horizX += chopDisp.x;
+      horizZ += chopDisp.y;
+      dxdx += chopGrad.x;
+      dzdz += chopGrad.y;
+      dxdz += chopGrad.z;
+      vDetail = vec2(0.0, gustAt(base.xz));
+
       // Forward-pitched face (WaveField.sampleSurface): the swell's sine is
       // replaced by the skewed series atan2(s sin t, 1 + s cos t) / s, which
       // stands the front face up toward vertical as s -> 1.
@@ -556,13 +645,25 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
         }
         float rUnb = (2.0 * envelope * (shoalRaw / max(1e-3, shoal))) / max(0.3, depth);
         float lat = dot(xzA, vec2(-peakDir.y, peakDir.x));
-        vec4 ro = rollerAt(envelope, phiR, rUnb, skewS, kLocalPeak, gs.x, gs.y, lat, uTime);
+        float churnW;
+        vec4 ro = rollerAt(envelope, phiR, rUnb, skewS, kLocalPeak, gs.x, gs.y, lat, uTime, churnW);
         if (ro.x != 0.0) {
           h += ro.x;
           rollerSlope = ro.y * peakDir;
           dhdx += rollerSlope.x;
           dhdz += rollerSlope.y;
         }
+        // Broken water heaves in boils and lumps (detail.js churn).
+        if (uGustPhase.w > 0.5 && (churnW > 0.001 || ro.x > 0.0)) {
+          vec3 cn = churnAt(xzA);
+          float ca = (min(uChopWind.z * 2.0 * envelope, uChopWind.w) * churnW + 0.3 * ro.x)
+            * (1.0 - smoothstep(uChopCfg.z * 0.6, uChopCfg.z * 1.2, length(position.xz)));
+          h += ca * cn.x;
+          dhdx += ca * cn.y;
+          dhdz += ca * cn.z;
+          rollerSlope += ca * cn.yz;
+        }
+        vDetail.x = churnW;
         vRoller = vec3(ro.z, ro.x, ro.w);
       }
 

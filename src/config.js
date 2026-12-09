@@ -566,6 +566,22 @@ export const TUNING = {
     foamEddies: 0.9,
     foamFreshLife: 3,
     foamResidualLife: 45,
+    // Surface detail (detail.js). Wind chop drawn as real geometry: the
+    // short end of the wind sea (about 7 to 24 m in the storm) with rms slope
+    // chopSlope and crest sharpening chopSharpness, out to chopReach metres
+    // from the camera. Gusts: patches of stronger and weaker wind that
+    // roughen and smooth the sea in turn (gustAmount). Churn: the boils and
+    // lumps of broken water, churnSize times the wave height high, at most
+    // churnMax metres, in the roller and over the back of the bore.
+    surfaceChop: true,
+    chopSlope: 0.15,
+    chopSharpness: 0.3,
+    chopReach: 220,
+    gusts: true,
+    gustAmount: 0.55,
+    churn: true,
+    churnSize: 0.07,
+    churnMax: 1.1,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
     // Local nonlinear shallow-water solver over the surf bank. The domain is
@@ -924,6 +940,12 @@ export const TUNE_CONTROLS = [
   { path: "water.roller", label: "whitewater roller", type: "toggle" },
   { path: "water.rollerSize", label: "roller thickness (x H)", min: 0, max: 0.8, step: 0.01 },
   { path: "water.splashSize", label: "splash-up height (x H)", min: 0, max: 1.2, step: 0.01 },
+  { path: "water.surfaceChop", label: "wind chop (geometry)", type: "toggle" },
+  { path: "water.chopSlope", label: "chop steepness", min: 0, max: 0.3, step: 0.005 },
+  { path: "water.gusts", label: "wind gust patches", type: "toggle" },
+  { path: "water.gustAmount", label: "gust strength", min: 0, max: 1, step: 0.01 },
+  { path: "water.churn", label: "churned broken water", type: "toggle" },
+  { path: "water.churnSize", label: "churn height (x H)", min: 0, max: 0.2, step: 0.005 },
   { path: "water.foamSim", label: "simulated whitewater foam", type: "toggle" },
   { path: "water.foamSource", label: "foam made per second", min: 0, max: 4, step: 0.05 },
   { path: "water.foamFreshLife", label: "fresh foam life (s)", min: 0.5, max: 15, step: 0.5 },

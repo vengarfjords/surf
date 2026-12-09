@@ -9,6 +9,7 @@ import { FoamSim } from "./water/foamsim.js";
 import { makeBathymetry } from "./water/bathymetry.js";
 import { BreakerContact, BreakerLips } from "./water/breaker.js";
 import { MAX_WAVES, probeFragmentShader, waterVertexShader } from "./water/shaders.js";
+import { CHOP_COUNT, CHURN_COUNT } from "./water/detail.js";
 import { glslSky } from "./atmosphere.js";
 
 const FULLSCREEN_VERT = /* glsl */ `
@@ -338,6 +339,11 @@ export class Ocean {
       uBreakerLip: { value: TUNING.water.breakerLip },
       // Whitewater roller (rollerAt): onset H/h, roller size, splash size, on.
       uRoller: { value: new THREE.Vector4(0.62, 0.45, 0.45, 1) },
+      uChopWaves: { value: Array.from({ length: CHOP_COUNT }, () => new THREE.Vector4()) },
+      uChurn: { value: Array.from({ length: CHURN_COUNT }, () => new THREE.Vector4()) },
+      uChopCfg: { value: new THREE.Vector4() },
+      uChopWind: { value: new THREE.Vector4(1, 0, 0, 0) },
+      uGustPhase: { value: new THREE.Vector4() },
       uFaceSkew: { value: TUNING.water.faceSkew || 0 },
       uMegaOn: { value: 0 },
       uMegaA: { value: new THREE.Vector4() },
@@ -579,6 +585,8 @@ export class Ocean {
         varying vec2 vLipUV;
         varying vec2 vTube;
         varying vec3 vRoller;
+        // (churn weight, gust) from the vertex shader (detail.js).
+        varying vec2 vDetail;
         varying vec2 vFoamSim;
         uniform vec4 uFoamSimView;
 
@@ -832,6 +840,28 @@ export class Ocean {
           vec3 view = normalize(uCameraPos - vWorld);
           float footW = length(fwidth(vWorld.xz));
           vec2 detail = detailSlope(vWorld.xz, vDistance, footW);
+          // Gusts roughen the ripples, lulls smooth them: the darker cat's
+          // paws and pale slicks that drift across a windy sea.
+          float gustR = 0.4 + 0.6 * clamp(vDetail.y, 0.3, 1.7);
+          detail *= gustR;
+          gRippleVar *= gustR * gustR;
+          // Broken water is churned: boils a metre or two across well up and
+          // spread, and the surface between them is broken into a jumble of
+          // small facets that blur its reflection.
+          float churnS = 0.0;
+          #ifndef LIP_SURFACE
+          churnS = clamp(vDetail.x, 0.0, 1.0);
+          if (churnS > 0.01 && vDistance < 400.0) {
+            vec2 bp = vWorld.xz * 0.7;
+            vec2 bw = vec2(vnoise(bp * 0.5 + uTime * 0.15), vnoise(bp * 0.5 + 5.2 - uTime * 0.12)) * 1.5;
+            float b0 = vnoise(bp + bw + uTime * 0.25);
+            float bx = vnoise(bp + bw + vec2(0.2, 0.0) + uTime * 0.25);
+            float bz = vnoise(bp + bw + vec2(0.0, 0.2) + uTime * 0.25);
+            float fadeB = churnS * (1.0 - smoothstep(150.0, 400.0, vDistance));
+            detail += -vec2(bx - b0, bz - b0) * 0.4 * 3.5 * fadeB;
+            gRippleVar += 0.02 * fadeB;
+          }
+          #endif
           float microHeight = detailHeight(vWorld.xz, vDistance);
           vec3 microN = normalize(vec3(n.x + detail.x, n.y, n.z + detail.y));
           // A lip is smooth, fast water: no wind ripples on it, but long
@@ -1080,7 +1110,7 @@ export class Ocean {
             float churnN = c1 * 0.6 + c2 * 0.28 + c3 * 0.12;
             float heap = clamp(wake.y, 0.0, 1.4) * (0.45 + 1.1 * churnN);
             float wwCover = smoothstep(0.32, 0.7, heap);
-            float hole = smoothstep(0.4, 0.24, churnN) * (1.0 - smoothstep(0.9, 1.4, wake.y));
+            float hole = smoothstep(0.4, 0.24, churnN) * (1.0 - 0.7 * smoothstep(0.9, 1.4, wake.y));
             wwCover *= 1.0 - 0.8 * hole;
             float keep = freshCover * (1.0 - smoothstep(40.0, 80.0, vDistance));
             foamCover = mix(foamCover, wwCover, keep);
@@ -1287,19 +1317,42 @@ export class Ocean {
             // haze at the horizon; a little shadowed in its own cell walls.
             vec3 foamLit = mix(ambient * 0.8, ambient * 1.12 + SKY_HORIZON_SUN * 0.06, foamTex) * uSeaLook.z;
             foamLit *= 1.0 + faceSun * 0.08;
+            // Foam is lit by its own shape, which the chop and the churn now
+            // give it: the sides of its heaps and boils that face the sky and
+            // the sun bright, hollows and sides turned away a cool grey.
+            {
+              vec3 nS = normalize(mix(n, microN, 0.35));
+              float flat0 = 0.92 + 0.24 * max(uSunDir.y, 0.0);
+              float shapeLit = (0.62 + 0.3 * nS.y + 0.24 * max(dot(nS, uSunDir), 0.0)) / flat0;
+              shapeLit = clamp(shapeLit, 0.55, 1.15);
+              float wS = 0.35 + 0.65 * max(freshCover, churnS);
+              foamLit *= mix(1.0, shapeLit, wS);
+            }
             // Fresh whitewater is brighter than settled foam, and foam is
             // never darker than the water it floats on (it scatters the same
             // bright sky the water reflects).
             foamLit *= 1.0 + 0.12 * freshCover;
             // Fresh whitewater is a heap of churned lumps: tops that face the
             // sky are brighter, creases between them darker and greyer.
-            if (freshCover > 0.01 && vDistance < 60.0) {
-              float lump = fbm2(p * 2.4 + vec2(uTime * 0.35, -uTime * 0.2)) * 0.55
+            if (max(freshCover, churnS) > 0.01 && vDistance < 90.0) {
+              float wFresh = max(freshCover, churnS * 0.8) * (1.0 - smoothstep(40.0, 90.0, vDistance));
+              vec2 lp = p * 2.4 + vec2(uTime * 0.35, -uTime * 0.2);
+              float l0 = fbm2(lp);
+              float lump = l0 * 0.55
                 + vnoise(p * 7.5 - vec2(uTime * 0.6, uTime * 0.4)) * 0.3
                 + vnoise(p * 19.0 + uTime * 0.9) * 0.15;
-              float crease = smoothstep(0.42, 0.18, lump);
-              float lumpShade = 0.84 + 0.34 * smoothstep(0.3, 0.8, lump) - 0.12 * crease;
-              foamLit *= mix(1.0, lumpShade, freshCover * (1.0 - smoothstep(25.0, 60.0, vDistance)));
+              // Each clot is lit from its own side: a normal from the slope
+              // of the clot pattern, a few tens of centimetres high.
+              vec2 lg = vec2(vnoise(lp * 1.3 + vec2(0.15, 0.0)) - vnoise(lp * 1.3), vnoise(lp * 1.3 + vec2(0.0, 0.15)) - vnoise(lp * 1.3)) / 0.15;
+              vec3 cN = normalize(vec3(-lg.x * 0.55, 1.0, -lg.y * 0.55) + vec3(n.x, n.y - 1.0, n.z));
+              float clotLit = (0.6 + 0.3 * cN.y + 0.3 * max(dot(cN, uSunDir), 0.0)) / (0.9 + 0.3 * max(uSunDir.y, 0.0));
+              float crease = smoothstep(0.42, 0.16, lump);
+              float lumpShade = (0.8 + 0.34 * smoothstep(0.3, 0.8, lump)) * clamp(clotLit, 0.6, 1.2);
+              foamLit *= mix(1.0, lumpShade, wFresh);
+              // Deep in the creases the foam is wet and thin, and the green
+              // water shows through it.
+              vec3 wetFoam = foamLit * 0.62 + sssColor * ambient * 0.22;
+              foamLit = mix(foamLit, wetFoam, crease * 0.65 * wFresh);
             }
             // The roller is a heap metres high: lit by its shape. Tops
             // and the side toward the sun bright, the undersides of its
@@ -1311,7 +1364,8 @@ export class Ocean {
               float rShade = (0.5 + 0.38 * skyF + 0.3 * sunF) * (0.82 + 0.36 * big);
               foamLit *= mix(1.0, rShade, min(1.0, rollerWW));
             }
-            foamLit = max(foamLit, above * mix(0.95, 1.1, foamTex) * (1.0 - 0.3 * min(1.0, rollerWW)));
+            // (Its shadowed creases can dip a little below it.)
+            foamLit = max(foamLit, above * mix(0.78, 1.08, foamTex) * (1.0 - 0.3 * min(1.0, rollerWW)));
             above = mix(above, foamLit, foamCover * 0.94);
 
 
@@ -1471,6 +1525,14 @@ export class Ocean {
       w.windSeaDirectionSpread,
       w.windSeaComponents,
       w.chop,
+      w.surfaceChop,
+      w.chopSlope,
+      w.chopSharpness,
+      w.churn,
+      w.churnSize,
+      w.churnMax,
+      w.gusts,
+      w.gustAmount,
     ].join("|");
     if (sig === this._waveSig) return false;
     this._waveSig = sig;
@@ -1525,6 +1587,17 @@ export class Ocean {
       TUNING.water.splashSize ?? 0.45,
       TUNING.water.roller === false ? 0 : 1,
     );
+    // Wind chop, gusts and churn (detail.js).
+    {
+      const d = this.water.detail;
+      const cw = this.uniforms.uChopWaves.value;
+      for (let i = 0; i < CHOP_COUNT; i++) cw[i].set(d.kx[i], d.kz[i], d.amp[i], d.phase[i]);
+      const cu = this.uniforms.uChurn.value;
+      for (let i = 0; i < CHURN_COUNT; i++) cu[i].set(d.ckx[i], d.ckz[i], d.cw[i], d.cphase[i]);
+      this.uniforms.uChopCfg.value.set(d.q, d.on ? 1 : 0, TUNING.water.chopReach ?? 220, d.gustOn ? d.gustAmount : 0);
+      this.uniforms.uChopWind.value.set(d.windX, d.windZ, d.churnSize, d.churnMax);
+      this.uniforms.uGustPhase.value.set(d.gustPhase[0], d.gustPhase[1], d.gustPhase[2], d.churnOn ? 1 : 0);
+    }
     this.uniforms.uFaceSkew.value = TUNING.water.faceSkew || 0;
     const w = TUNING.water;
     this.uniforms.uMegaOn.value = w.megaWave && w.megaHeight > 0 ? 1 : 0;
