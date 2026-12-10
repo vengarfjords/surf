@@ -124,22 +124,26 @@ const _q = {};
 const _wp2 = {};
 
 /**
- * The tube's back wall (mirrors brkWall in shaders.js): from Q on the curl's
- * ceiling a quarter circle down to V, then a cubic from V, leaving straight
- * down, to the join J on the face. All relative to the crest.
+ * The tube's back wall (mirrors brkWall in shaders.js): it leaves the curl's
+ * ceiling at Q heading back along it, turns down through a circle of radius
+ * r to V, then a cubic from V, leaving straight down, runs to the join J on
+ * the face. All relative to the crest.
  */
 export function tubeWall(col, s, out = {}) {
-  const aq = Math.min(0.3047, 0.5 * s.tipA);
-  const Qi = lipSheetPoint(s, aq, -1, _q);
-  const qix = Qi.x;
-  const qiy = Qi.y;
-  const Qo = lipSheetPoint(s, aq, 1, _q);
-  const Q = { x: mix(qix, Qo.x, 0.25), y: mix(qiy, Qo.y, 0.25) };
+  const aq = Math.min(0.45, 0.5 * s.tipA);
+  const Q = lipSheetPoint(s, aq, -1, _q);
   out.qx = Q.x;
-  out.qy = Q.y + 0.15;
-  out.r = Math.min(0.7 * Math.max(0, Q.x), 0.2 * col.H * col.amp);
-  out.vx = out.qx - out.r;
-  out.vy = out.qy - out.r;
+  out.qy = Q.y;
+  const B = lipSheetPoint(s, Math.max(0, aq - 0.03), -1, _q);
+  const bx = Math.min(B.x - out.qx, -1e-3);
+  const by = B.y - out.qy;
+  const rise = clamp(by / Math.hypot(bx, by), -0.6, 0.6);
+  out.hx = -Math.sqrt(1 - rise * rise);
+  out.hy = rise;
+  out.turn = Math.PI / 2 + Math.asin(rise);
+  out.r = Math.min(0.35 * col.H * col.amp, (0.9 * Math.max(0, out.qx)) / (1 + rise));
+  out.vx = out.qx + out.r * (-1 - rise);
+  out.vy = out.qy - out.r * Math.sqrt(1 - rise * rise);
   out.jx = col.joinX;
   out.jy = Math.min(col.joinY, out.vy - 0.5);
   const sl = Math.min(-0.2, col.joinSlope);
@@ -148,8 +152,10 @@ export function tubeWall(col, s, out = {}) {
   out.tjy = sl / tl;
   out.steep =
     col.amp * smoothstep(0.1, 0.7, col.stage) * (1 - smoothstep(1.3, 2.2, col.stage)) * mix(0.3, 1, col.plunge);
-  out.xS = 0.3 * Q.x;
-  const lc = 1.5708 * out.r;
+  // Once thrown, the wall's top always meets the ceiling (brkWall).
+  out.attach = smoothstep(0.02, 0.2, col.amp) * smoothstep(0.1, 0.4, col.stage) * (1 - smoothstep(1.3, 2.2, col.stage));
+  out.xS = 0.3 * out.qx;
+  const lc = out.turn * out.r;
   const lh = 1.15 * Math.hypot(out.jx - out.vx, out.jy - out.vy);
   out.split = Math.min(0.5, (2 * lc) / Math.max(1e-3, lc + lh));
   return out;
@@ -158,9 +164,13 @@ export function tubeWall(col, s, out = {}) {
 /** The wall at u (0 at Q, 1 at the join): its point in out.x, out.y (brkWallAt). */
 export function tubeWallAt(w, u, out) {
   if (u < w.split) {
-    const ph = (u / Math.max(1e-4, w.split)) * 1.5708;
-    out.x = w.qx - w.r * Math.sin(ph);
-    out.y = w.qy + w.r * (Math.cos(ph) - 1);
+    const ps = (u / Math.max(1e-4, w.split)) * w.turn;
+    const cs = Math.cos(ps);
+    const sn = Math.sin(ps);
+    const tx = w.hx * cs - w.hy * sn;
+    const ty = w.hx * sn + w.hy * cs;
+    out.x = w.qx + w.r * (-w.hy + ty);
+    out.y = w.qy + w.r * (w.hx - tx);
     return out;
   }
   const t = (u - w.split) / Math.max(1e-4, 1 - w.split);
@@ -182,7 +192,7 @@ const _wp = {};
 export function tubePush(w, x, y, out) {
   out.x = x;
   out.y = y;
-  if (!(w.steep > 0) || x <= 0 || x >= w.jx) return out;
+  if (!(Math.max(w.steep, w.attach) > 0) || x <= 0 || x >= w.jx) return out;
   let u = 0;
   let p = _wp;
   if (x < w.xS) {
@@ -192,7 +202,8 @@ export function tubePush(w, x, y, out) {
     u = (x - w.xS) / Math.max(1e-3, w.jx - w.xS);
     p = tubeWallAt(w, u, _wp);
   }
-  const k = w.steep * (1 - smoothstep(0.9, 1, u));
+  const top = w.attach * (1 - smoothstep(w.split, Math.min(0.85, w.split + 0.3), u));
+  const k = Math.max(w.steep, top) * (1 - smoothstep(0.9, 1, u));
   out.x = mix(x, p.x, k);
   out.y = mix(y, p.y, k);
   return out;
@@ -586,7 +597,7 @@ export class BreakerContact {
     const s = lipShape(lip, cfg, this.shape);
     const w = tubeWall(lip, s, this.wall);
     this.lateral = -lip.px * Sz + lip.pz * Sx;
-    if (!(w.steep > 0)) return;
+    if (!(Math.max(w.steep, w.attach) > 0)) return;
     const f = P.fieldAt(lip.px, lip.pz, this._g);
     const kEff = W.peakK * f.ratio;
     const front = (Math.PI - 2 * Math.asin(f.skewS)) / kEff;
@@ -633,7 +644,7 @@ export class BreakerContact {
    * pocket). h is the heightfield's height there.
    */
   heightAt(x, z, h) {
-    if (!this.active || !(this.wall.steep > 0)) return h;
+    if (!this.active || !(Math.max(this.wall.steep, this.wall.attach) > 0)) return h;
     const W = this.probe.wave;
     const Sx = W.peakDirX;
     const Sz = W.peakDirZ;
@@ -1099,7 +1110,7 @@ function lipVertexShader(rows) {
   varying float vLipRoot;
   varying float vLipTear;
   varying vec2 vTube;
-  varying vec3 vUnroll;
+  varying vec4 vUnroll;
   varying vec3 vRoller;
   varying vec2 vFoamSim;
   varying vec2 vDetail;
@@ -1152,7 +1163,7 @@ function lipVertexShader(rows) {
     vLipUnroll = 0.0;
     vLipRoot = 0.0;
     vLipTear = 0.0;
-    vUnroll = vec3(0.0);
+    vUnroll = vec4(0.0);
     vBreak = 0.0;
     vBreakZone = 0.0;
     vFacePhaseCS = vec2(1.0, 0.0);
@@ -1220,7 +1231,9 @@ function lipVertexShader(rows) {
     // chop (detail.js) that the columns leave out: lay the same chop on
     // the root so the two meet without a step, fading it out up the curl.
     {
-      float rootW = 1.0 - smoothstep(0.0, 0.3, tau);
+      // (Only outside: on the inside the sea's face is stood up into the
+      // tube's wall, which carries none where it meets the ceiling.)
+      float rootW = side > 0.0 ? 1.0 - smoothstep(0.0, 0.3, tau) : 0.0;
       if (rootW > 0.0) {
         vec3 chs; vec2 cdisp; vec3 cgrad;
         float fade = 1.0 - smoothstep(uChopCfg.z * 0.5, uChopCfg.z, length(P.xz - uCenter));
@@ -1240,23 +1253,36 @@ function lipVertexShader(rows) {
     BrkShape bs = brkShape(c);
     float arcLen = max(1.0, (c.a + c.b) * 0.5 * c.amp * bs.tipA);
     // On the inside of the curl the ceiling runs into the tube's back wall
-    // (the sea's face stood up, brkWall) at angle aq: toward there the lip's
+    // (the sea's face stood up, brkWall) at angle aQ: toward there the lip's
     // own shading hands over to the sea's, and both get the same shade of
     // the curl overhead, so the two read as one surface of water.
     float lipness = 1.0;
-    if (side < 0.0) {
-      float tauQ = bs.tipA > 1e-4 ? min(0.3047, 0.5 * bs.tipA) / bs.tipA : 0.0;
-      lipness = smoothstep(tauQ, tauQ + 0.3, tau);
-      float pitching = smoothstep(0.1, 0.5, c.stage) * (1.0 - smoothstep(1.2, 2.0, c.stage));
-      float below = smoothstep(0.5, 3.0, c.crest.y - P.y);
-      vTube = vec2(below * c.amp * pitching * c.plunge, c.amp * (1.0 - smoothstep(0.9, 1.6, c.stage)));
-      vTube.x *= 1.0 - lipness;
-      vTube.y *= 1.0 - lipness;
-    }
+    float aQ = brkAttachAngle(bs);
+    float tauQ = bs.tipA > 1e-4 ? aQ / bs.tipA : 0.0;
+    if (side < 0.0) lipness = smoothstep(tauQ, tauQ + 0.3, tau);
     // On the outside, the root is the back of the wave: there too the
     // sheet takes the sea's shading, so the crest has no line along it.
     if (side > 0.0) lipness = smoothstep(0.02, 0.25, tau);
+    {
+      // The sea's own values where the sheet joins it (the crest outside,
+      // the wall's top inside; shaders.js blends the wall's to these), for
+      // the shading the sheet shares with the sea at its root.
+      float pitching = smoothstep(0.1, 0.5, c.stage) * (1.0 - smoothstep(1.2, 2.0, c.stage));
+      float below = smoothstep(0.5, 3.0, c.crest.y - P.y);
+      vTube = vec2(below * c.amp * pitching * c.plunge, c.amp * (1.0 - smoothstep(0.9, 1.6, c.stage)));
+      vTube *= 1.0 - lipness;
+      vUnroll = vec4(0.0, 1.0, 0.5 * c.H, 0.0);
+      vDetail = vec2(0.0, gustAt(P.xz));
+      if (side < 0.0) vFacePhaseCS = vec2(cos(BRK_JOIN_PHASE), sin(BRK_JOIN_PHASE));
+    }
     vLip = vec4(lipness, glow * lipness, foam * lipness, side);
+    // Where the lip's foam is lit as a churned heap (the fragment's
+    // rollerWW): outside, as it whitens; inside the tube, only once it has
+    // landed, and at the torn tip. The inside of a curl still pitching is
+    // clear green water, and a heap lit as if it faced the sky turned into
+    // dark grey flecks all over its curtain.
+    // (In .y: the sea's own roller values, .x and .z, stay zero on it.)
+    vRoller = vec3(0.0, side > 0.0 ? 1.0 : max(collapse, smoothstep(0.75, 1.0, tau)), 0.0);
     // The sheet is the crest's water thrown forward: it keeps the crest's
     // shade all the way to the tip (the sea's own height where it hands
     // over at the back wall).
@@ -1270,13 +1296,16 @@ function lipVertexShader(rows) {
     // the sea's without a step and are not smeared down the curtain.
     {
       float xP = dot(P.xz - c.crest.xz, gS);
+      // (The arc's true length: near the root a flat lip's arc runs
+      // twice as far per radian as near the tip, and a pattern laid by an
+      // even share of it was squeezed there against the sea's.)
       if (side > 0.0) {
-        vLipUnroll = tau * arcLen - xP;
+        vLipUnroll = brkArcLen(bs, 0.0, tau * bs.tipA) - xP;
       } else {
-        float tauQ = bs.tipA > 1e-4 ? min(0.3047, 0.5 * bs.tipA) / bs.tipA : 0.0;
-        vec2 nq; float tq; float sq;
-        vec3 PQ = lipPoint(c, 2.0 * MO - tauQ * MO, nq, tq, sq);
-        vLipUnroll = -(tau - tauQ) * arcLen - (xP - dot(PQ.xz - c.crest.xz, gS));
+        // Inside, it runs on from the tube's wall at Q (brkWallU), so the
+        // ceiling's patterns carry on from the wall's without a step.
+        BrkWall bw = brkWall(c, bs);
+        vLipUnroll = brkWallU(bw, 0.0) - brkArcLen(bs, aQ, tau * bs.tipA) - xP;
       }
     }
     // On the sheet this carries how far along the curl a point is (0 at the

@@ -78,51 +78,77 @@ vec2 brkSheet(BrkShape s, float al, float side, out vec2 nOut) {
   return J + N * (0.5 * t * side);
 }
 
-// The tube's back wall: the face under the lip stood up and bent so the
-// curl's ceiling runs on into it. From Q on the ceiling (where the wall
-// starts, level there) a quarter circle of radius r turns down to V, and a
-// cubic leaves V straight down and leans out into the face at the join J,
+// The tube's back wall: the face under the lip stood up and curled over
+// into the curl's ceiling. It leaves the ceiling's inside at Q heading back
+// along the ceiling itself, so the two are one smooth surface of water with
+// no crease where they meet; a circle of radius r turns it on down to V, and
+// a cubic leaves V straight down and leans out into the face at the join J,
 // along the face's slope. The face from xS to J is laid along this wall,
 // evenly by its length, so the mesh has vertices all round the bend.
-struct BrkWall { vec2 Q; float r; vec2 V; vec2 J; vec2 tJ; float steep; float xS; float split; float ph0; };
+struct BrkWall { vec2 Q; vec2 hQ; float r; float turn; vec2 V; vec2 J; vec2 tJ; float steep; float xS; float split; float lc; float lh; float attach; };
+
+// How far round the curl (radians of its arc) the wall leaves the ceiling.
+float brkAttachAngle(BrkShape s) {
+  return min(0.45, 0.5 * s.tipA);
+}
+
+// The length of the sheet's middle from arc angle a0 to a1 (Simpson's rule;
+// negative back toward the root).
+float brkArcLen(BrkShape s, float a0, float a1) {
+  float h = (a1 - a0) * 0.25;
+  float sum = 0.0;
+  for (int i = 0; i <= 4; i++) {
+    float al = a0 + float(i) * h;
+    float f = length(vec2(s.a * cos(al), s.b * sin(al)));
+    sum += f * (i == 0 || i == 4 ? 1.0 : (i == 2 ? 2.0 : 4.0));
+  }
+  return sum * h / 3.0;
+}
 
 BrkWall brkWall(BrkCol c, BrkShape s) {
   BrkWall w;
   vec2 nq;
-  float aq = min(0.3047, 0.5 * s.tipA);
-  // A quarter of the way into the sheet from its inside: the wall leaves
-  // the ceiling at a slant, which draws a clean line where the two meet
-  // instead of two nearly parallel surfaces shimmering through each other.
-  vec2 Qin = brkSheet(s, aq, -1.0, nq);
-  vec2 Q = mix(Qin, brkSheet(s, aq, 1.0, nq), 0.25) + vec2(0.0, 0.15);
-  w.Q = Q;
-  w.r = min(0.7 * max(0.0, Q.x), 0.2 * c.H * c.amp);
-  // Where the circle comes out of the ceiling: up to there its shading
-  // normal stays the ceiling's, so the line where they meet does not show.
-  w.ph0 = acos(clamp(1.0 - (Q.y - Qin.y) / max(0.01, w.r), 0.0, 1.0));
-  w.V = Q - vec2(w.r);
+  float aq = brkAttachAngle(s);
+  w.Q = brkSheet(s, aq, -1.0, nq);
+  // The ceiling's own direction at Q, back toward the root (it rises that
+  // way): the wall sets off along it.
+  vec2 back = brkSheet(s, max(0.0, aq - 0.03), -1.0, nq) - w.Q;
+  back.x = min(back.x, -1e-3);
+  float rise = clamp(normalize(back).y, -0.6, 0.6);
+  w.hQ = vec2(-sqrt(1.0 - rise * rise), rise);
+  w.turn = 1.5708 + asin(rise);
+  // A barrel is round inside: the bend is wide, as wide as fits in front
+  // of the crest. (Its centre is r below the ceiling at Q.)
+  w.r = min(0.35 * c.H * c.amp, 0.9 * max(0.0, w.Q.x) / (1.0 + rise));
+  w.V = w.Q + w.r * vec2(-1.0 - rise, -sqrt(1.0 - rise * rise));
   w.J = vec2(c.join.x, min(c.join.y, w.V.y - 0.5));
   w.tJ = normalize(vec2(1.0, min(-0.2, c.join.z)));
   // The face stands up as the lip throws, and lies down again as the tube
   // collapses.
   w.steep = c.amp * smoothstep(0.1, 0.7, c.stage) * (1.0 - smoothstep(1.3, 2.2, c.stage))
     * mix(0.3, 1.0, c.plunge);
-  w.xS = 0.3 * Q.x;
+  // Once the lip is thrown, the wall's top always meets the ceiling: the
+  // curl is the face's own water, and a face that only part stood up left
+  // the lip's underside showing past its top, with a crease along the tube.
+  w.attach = smoothstep(0.02, 0.2, c.amp) * smoothstep(0.1, 0.4, c.stage) * (1.0 - smoothstep(1.3, 2.2, c.stage));
+  w.xS = 0.3 * w.Q.x;
   // The bend gets twice its share of the face's vertices: it is the tight
-  // part, and the mesh far from the camera is coarse.
-  float lc = 1.5708 * w.r;
-  float lh = 1.15 * length(w.J - w.V);
-  w.split = min(0.5, 2.0 * lc / max(1e-3, lc + lh));
+  // part, and the mesh far from the camera is coarse. lc and lh are the
+  // bend's and the rest of the wall's lengths.
+  w.lc = w.turn * w.r;
+  w.lh = 1.15 * length(w.J - w.V);
+  w.split = min(0.5, 2.0 * w.lc / max(1e-3, w.lc + w.lh));
   return w;
 }
 
 // The wall at u (0 at Q, 1 at J) and its tangent, pointing down the wall.
 vec2 brkWallAt(BrkWall w, float u, out vec2 tang) {
   if (u < w.split) {
-    float ph = u / max(1e-4, w.split) * 1.5708;
-    float phN = max(0.0, ph - w.ph0) / max(0.05, 1.5708 - w.ph0) * 1.5708;
-    tang = vec2(-cos(phN), -sin(phN));
-    return w.Q + w.r * vec2(-sin(ph), cos(ph) - 1.0);
+    float ps = u / max(1e-4, w.split) * w.turn;
+    float cs = cos(ps);
+    float sn = sin(ps);
+    tang = vec2(w.hQ.x * cs - w.hQ.y * sn, w.hQ.x * sn + w.hQ.y * cs);
+    return w.Q + w.r * (vec2(-w.hQ.y, w.hQ.x) + vec2(tang.y, -tang.x));
   }
   float t = (u - w.split) / max(1e-4, 1.0 - w.split);
   float L = length(w.J - w.V);
@@ -225,27 +251,52 @@ vec2 brkRollerGate(vec2 xz, vec2 S) {
 // A face point (x along travel, y up, from the crest) moved onto the wall
 // (and the face above the wall's start into the lip's root).
 // Returns the new point in xy and, in zw, the wall's normal there (zero
-// where the face is left as it is); weight is how far it moved over.
-vec4 brkPush(BrkWall w, float x, float y, out float weight) {
+// where the face is left as it is); weight is how far it moved over, u where
+// it is on the wall (0 at Q, 1 at the join) and arc its distance down the
+// wall from Q (negative in the root).
+vec4 brkPush(BrkWall w, float x, float y, out float weight, out float u, out float arc) {
   weight = 0.0;
-  if (w.steep <= 0.0 || x <= 0.0 || x >= w.J.x) return vec4(x, y, 0.0, 0.0);
+  u = 0.0;
+  arc = 0.0;
+  if (max(w.steep, w.attach) <= 0.0 || x <= 0.0 || x >= w.J.x) return vec4(x, y, 0.0, 0.0);
   vec2 tang;
   vec2 p;
-  float u = 0.0;
   if (x < w.xS) {
     // From the crest to Q, inside the lip's root where it is never seen:
     // the face's top, laid on a line so its neighbours on the wall stay
-    // its neighbours.
+    // its neighbours. The line runs forward to Q and the wall comes back
+    // from it, so the mesh folds there: its normal is the wall's at Q, or
+    // the triangles across the fold blended an up-facing normal into the
+    // down-facing top of the wall and lit a dark, ragged band all along
+    // where the wall meets the ceiling.
     p = w.Q * (x / w.xS);
-    tang = normalize(w.Q);
+    tang = w.hQ;
+    arc = -(1.0 - x / w.xS) * length(w.Q);
   } else {
     u = (x - w.xS) / max(1e-3, w.J.x - w.xS);
     p = brkWallAt(w, u, tang);
+    arc = u < w.split ? u / max(1e-4, w.split) * w.lc : w.lc + (u - w.split) / max(1e-4, 1.0 - w.split) * w.lh;
   }
-  // The last bit hands back to the face itself (its own small waves).
-  weight = w.steep * (1.0 - smoothstep(0.9, 1.0, u));
+  // The bend is held to the ceiling whole (part laid on it, it would bulge
+  // off the circle and crease where it meets the ceiling); below, the face
+  // stands up as far as the throw has got; the last bit hands back to the
+  // face itself (its own small waves).
+  float top = w.attach * (1.0 - smoothstep(w.split, min(0.85, w.split + 0.3), u));
+  weight = max(w.steep, top) * (1.0 - smoothstep(0.9, 1.0, u));
   return vec4(mix(vec2(x, y), p, weight), -tang.y, tang.x);
 }
+
+// Where a point arc metres down the wall from Q lies in the unrolled
+// surface coordinate shared by the wall and the lip's inside (metres along
+// travel from the crest): the face's own value at the join (by its height),
+// less the way back up the wall. The lip's inside carries on from Q.
+float brkWallU(BrkWall w, float arc) {
+  return (w.J.x - w.J.y) - (w.lc + w.lh - arc);
+}
+
+// The phase the sea's shading takes where the wall meets the ceiling, which
+// the lip's inside takes too (a little way down the front face).
+const float BRK_JOIN_PHASE = 0.6;
 `;
 
 /**
@@ -454,7 +505,7 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
     // Foam on a big, steep wave's face is laid out unrolled up the face:
     // offset along the travel direction (m), its weight, and the swell's
     // local amplitude (m).
-    varying vec3 vUnroll;
+    varying vec4 vUnroll;
     uniform sampler2D uBrkCols;
     uniform vec4 uBrkWindow;
     uniform vec4 uBrkCfg2;
@@ -636,7 +687,8 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       float unrollW = smoothstep(0.45, 0.9, kLocalPeak * envelope / max(0.05, 1.0 - skewS));
       float unrollH = 2.0 * envelope;
       float unrollF = facePhase >= 0.0 ? -unrollH * (0.5 - 0.5 * cos(facePhase)) : unrollH * facePhase / 3.14159265;
-      vUnroll = vec3(unrollF * unrollW, unrollW, envelope);
+      // .w: the shift the ripples take, which is only a tube wall's (below).
+      vUnroll = vec4(unrollF * unrollW, unrollW, envelope, 0.0);
 
       float peakArg = uPeakKx * base.x + uPeakKz * base.z + uPeakK * delay + uPeakPhase;
       float lipPhase = peakArg - 0.55;
@@ -763,6 +815,9 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
       // (brkWall): laid onto it, blended between the two nearest breaker
       // columns, its normal turned with it. The lip's ceiling runs on into
       // this wall, so lip and face are one surface of water.
+      float joinW = 0.0;
+      float joinH = 1.0;
+      float joinXi = 1.0;
       if (uBrkOn > 0.5) {
         vec2 bC = vec2(-peakDir.y, peakDir.x);
         float cjf = (dot(world.xz, bC) - uBrkWindow.x) / uBrkWindow.y;
@@ -774,6 +829,16 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
           vec2 dN = vec2(0.0);
           float wSum = 0.0;
           float rootSum = 0.0;
+          // The shared surface coordinate on the wall (offset along travel,
+          // its weight) and how near the ceiling's join the point is, with
+          // the height and plunge of the wave there.
+          float oSum = 0.0;
+          float cSum = 0.0;
+          // Each column's wall point (along travel and up, absolute; z set
+          // when there is one), for the wall's slope along the crest.
+          vec3 pA = vec3(0.0);
+          vec3 pB = vec3(0.0);
+          vec3 jSum = vec3(0.0);
           for (int side = 0; side < 2; side++) {
             int j = j0 + side;
             float cw = side == 0 ? 1.0 - fj : fj;
@@ -785,13 +850,22 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
               if (along <= 0.0 || along >= texelFetch(uBrkCols, ivec2(j, k * ${BREAKER_FIELDS} + 3), 0).x) continue;
               BrkCol c = brkFetch(j, k);
               BrkWall bw = brkWall(c, brkShape(c));
-              float wt;
-              vec4 pr = brkPush(bw, along, world.y - c.crest.y, wt);
+              float wt; float wu; float arc;
+              vec4 pr = brkPush(bw, along, world.y - c.crest.y, wt, wu, arc);
               if (wt <= 0.0) continue;
               dOff += cw * vec3(pr.x - along, pr.y - (world.y - c.crest.y), 0.0);
               dN += cw * wt * pr.zw;
               wSum += cw * wt;
               rootSum += cw * (along < bw.xS && c.amp > 0.25 ? 1.0 : 0.0);
+              // Down the wall the coordinate runs on from the ceiling's,
+              // handing back to the face's own toward the join.
+              float colB = wt * (1.0 - smoothstep(0.55, 1.0, wu));
+              oSum += cw * colB * (brkWallU(bw, arc) - pr.x);
+              cSum += cw * colB;
+              float jw = cw * wt * (1.0 - smoothstep(0.05, 0.4, wu));
+              jSum += vec3(jw, jw * c.H, jw * c.plunge);
+              vec3 pc = vec3(dot(c.crest.xz, peakDir) + pr.x, c.crest.y + pr.y, 1.0);
+              if (side == 0) pA = pc; else pB = pc;
               break;
             }
           }
@@ -801,16 +875,43 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
             world.y += dOff.y;
             h += dOff.y;
             swellOnlyH += dOff.y;
-            // The foam's unrolled coordinate runs on down the wall by its
-            // own drop: the face's top, nearly level, is stood up here, and
-            // laid by the face's height alone its foam hung down the wall in
-            // long teeth.
+            // The unrolled coordinate runs on down the wall by its own
+            // drop (laid by the face's height alone, the foam hung down the
+            // wall in long teeth), and near the ceiling it is the one the
+            // lip's inside uses, so patterns run across the join.
             vUnroll.x += dOff.y * vUnroll.y;
+            // The ripples take only the wall's: the face's own unrolling
+            // swings by metres from one vertex to the next where a small
+            // wave's face stands up (its weight is steep in the skew), and
+            // the ripples, a few tens of centimetres long, were sheared by it
+            // into bright vertical streaks.
+            if (cSum > 1e-4) {
+              float wallU = -oSum / cSum;
+              vUnroll.x = mix(vUnroll.x, wallU, clamp(cSum, 0.0, 1.0));
+              vUnroll.w = wallU * clamp(cSum, 0.0, 1.0);
+            }
+            joinW = clamp(jSum.x, 0.0, 1.0);
+            joinH = jSum.y / max(1e-4, jSum.x);
+            joinXi = mix(0.5, 2.8, jSum.z / max(1e-4, jSum.x));
             vec3 S3 = vec3(peakDir.x, 0.0, peakDir.y);
             vec3 C3 = vec3(bC.x, 0.0, bC.y);
-            float lc = clamp(dot(n, C3), -0.95, 0.95);
+            // The wall's normal from its own shape: across it from the
+            // wall's profile, and along the crest from how the wall changes
+            // from one column to the next, which the lip's ceiling has too
+            // (its normal comes from its neighbours). Seen edge on from
+            // inside the tube, the face's own sideways tilt that the wall
+            // carried before was enough to light the top of the wall a
+            // shade darker than the ceiling it runs into.
+            vec3 tC = C3;
+            if (pA.z > 0.5 && pB.z > 0.5) {
+              vec2 dP = clamp((pB.xy - pA.xy) / uBrkWindow.y, vec2(-2.0), vec2(2.0));
+              tC += S3 * dP.x + vec3(0.0, dP.y, 0.0);
+            }
             vec2 n2 = normalize(dN);
-            vec3 nw = normalize(C3 * lc + (S3 * n2.x + vec3(0.0, n2.y, 0.0)) * sqrt(1.0 - lc * lc));
+            vec3 nP = S3 * n2.x + vec3(0.0, n2.y, 0.0);
+            vec3 nw = cross(tC, S3 * n2.y - vec3(0.0, n2.x, 0.0));
+            nw = length(nw) > 1e-6 ? normalize(nw) : nP;
+            if (dot(nw, nP) < 0.0) nw = -nw;
             n = normalize(mix(n, nw, clamp(wSum, 0.0, 1.0)));
           }
         }
@@ -922,6 +1023,23 @@ export function waterVertexShader(maxWaves = MAX_WAVES) {
         }
       }
       vRoller.x = max(vRoller.x, foamBall * 0.9);
+
+      // Where the wall meets the ceiling the sea's shading takes the values
+      // the lip's inside has there (breaker.js), so the two meshes shade
+      // the water the same across the join and it has no line along it.
+      if (joinW > 0.0) {
+        vFoamSim *= 1.0 - joinW;
+        vDetail = mix(vDetail, vec2(0.0, gustAt(world.xz)), joinW);
+        vRoller *= 1.0 - joinW;
+        vBreak *= 1.0 - joinW;
+        vBreakZone *= 1.0 - joinW;
+        vCapSlope *= 1.0 - joinW;
+        vJacobian = mix(vJacobian, 1.0, joinW);
+        vFacePhaseCS = normalize(mix(vFacePhaseCS, vec2(cos(BRK_JOIN_PHASE), sin(BRK_JOIN_PHASE)), joinW));
+        vUnroll.yz = mix(vUnroll.yz, vec2(1.0, 0.5 * joinH), joinW);
+        vDepth = mix(vDepth, 1.3 * joinH, joinW);
+        vXi = mix(vXi, joinXi, joinW);
+      }
     }
   `;
 }

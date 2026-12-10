@@ -190,6 +190,16 @@ const VERT = /* glsl */ `
       center = vec3(base.x + C.x * lat, y0 + 0.4 + rise, base.y + C.y * lat);
       center.xz += (uWWind.xy * 4.0 + S * cW * 0.15) * ta;
       vAlpha = life * pitch * 0.09;
+      // Off the top it never falls back through the sheet into the tube:
+      // it fades out before its lower edge sinks past the curl's ceiling.
+      // (Falling inside, a sprite metres across was cut off by the tube's
+      // wall and ceiling into a flat, hard-edged pane hanging in the barrel.)
+      float xr = dot(center.xz - c.crest.xz, S);
+      if (h2 < 0.5 && xr > -2.0 && xr < s.a * sin(min(s.tipA, 1.5708))) {
+        float alT = min(asin(clamp(xr / s.a, 0.0, 1.0)), s.tipA);
+        float yIn = c.crest.y + brkSheet(s, alT, -1.0, nn).y;
+        vAlpha *= smoothstep(0.0, 1.0, center.y - 0.8 * size - yIn);
+      }
     }
 
     vKind = kind;

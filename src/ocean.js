@@ -596,7 +596,7 @@ export class Ocean {
         varying vec2 vTube;
         // Unrolled foam coordinate offset on a big wave's face, its weight
         // and the swell's local amplitude (shaders.js).
-        varying vec3 vUnroll;
+        varying vec4 vUnroll;
         varying vec3 vRoller;
         // (churn weight, gust) from the vertex shader (detail.js).
         varying vec2 vDetail;
@@ -899,7 +899,8 @@ export class Ocean {
           #endif
           float vFacePhase = atan(vFacePhaseCS.y, vFacePhaseCS.x);
           #ifdef LIP_SURFACE
-          gSoftDown = 1.0;
+          // (At its roots the sheet has the sea's own value there.)
+          gSoftDown = clamp(vTube.y + vLip.x, 0.0, 1.0);
           #else
           gSoftDown = clamp(vTube.y, 0.0, 1.0);
           #endif
@@ -916,6 +917,11 @@ export class Ocean {
           // length from where it joins the sea, so the coordinates run on
           // from the sea's without a step.
           surfP = vWorld.xz + vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK) * vLipUnroll;
+          #else
+          // Up the wall of a tube they are unrolled into its ceiling
+          // (vUnroll.w, shaders.js), where they run on into the lip's, so the
+          // ripples cross the join without a line.
+          surfP = vWorld.xz - vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK) * vUnroll.w;
           #endif
           float footW = length(fwidth(surfP));
           vec2 detail = detailSlope(surfP, vDistance, footW);
@@ -931,7 +937,7 @@ export class Ocean {
           #ifndef LIP_SURFACE
           churnS = clamp(vDetail.x, 0.0, 1.0);
           if (churnS > 0.01 && vDistance < 400.0) {
-            vec2 bp = vWorld.xz * 0.7;
+            vec2 bp = surfP * 0.7;
             vec2 bw = vec2(vnoise(bp * 0.5 + uTime * 0.15), vnoise(bp * 0.5 + 5.2 - uTime * 0.12)) * 1.5;
             float b0 = vnoise(bp + bw + uTime * 0.25);
             float bx = vnoise(bp + bw + vec2(0.2, 0.0) + uTime * 0.25);
@@ -942,7 +948,13 @@ export class Ocean {
           }
           #endif
           float microHeight = detailHeight(surfP, vDistance);
-          vec3 microN = normalize(vec3(n.x + detail.x, n.y, n.z + detail.y));
+          // The ripples' slopes are laid in the surface's own plane (along
+          // the crest, and along the unrolled coordinate): on flat water that
+          // is x, z, but on a wall that stands vertical, or the ceiling of a
+          // curl, adding them to x, z only tipped the normal sideways and
+          // drew the ripples as vertical striations.
+          vec2 dirS = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
+          vec3 microN = normalize(n + surfaceTilt(vec2(dot(detail, vec2(-dirS.y, dirS.x)), dot(detail, dirS)), n));
           // A lip is the wave's own water thrown forward: it keeps the sea's
           // ripples (laid on the unrolled sheet, so they run on from the
           // back of the wave), smoothed a little and stretched by long flow
@@ -964,12 +976,14 @@ export class Ocean {
             microN = normalize(n + rip * (1.0 - 0.35 * vLip.x) + (lc * g.x + ls * g.y) * vLip.x);
           }
           #endif
-          // The sea's normal always points up; a lip's outside turns over
-          // and faces down toward the water it is falling on, and must be
-          // lit and mirror like that, not as if it faced the sky.
-          #ifndef LIP_SURFACE
-          if (microN.y < 0.0) microN = -microN;
-          #endif
+          // A ripple never faces away from the surface it is on. (Turning
+          // every down-facing normal up, as the sea's shading did, lit the
+          // top of a tube's wall, where the face curls over into the ceiling
+          // and faces down, as if it were seen from under the water: a flat
+          // dark band all along the tube. A lip's outside turns over and
+          // faces down too, toward the water it is falling on.)
+          float mnd = dot(microN, n);
+          if (mnd < 0.05) microN = normalize(microN + n * (0.05 - mnd));
 
           float distFilter = smoothstep(900.0, 5200.0, vDistance);
           microN = normalize(mix(microN, n, distFilter * 0.6));
@@ -986,33 +1000,29 @@ export class Ocean {
           vec2 megaDir = vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK);
           bool megaFront = vFacePhase > 0.0 && megaRise > 0.02;
 
-          vec2 p = surfP;
-          // On a big, steep wave the foam is laid on its face unrolled: the
-          // sea's own coordinates run on up the face by its height (vUnroll,
-          // shaders.js) instead of being projected straight down onto it. At
-          // a distance a near-vertical face is drawn with one row of long
+          // On a big, steep wave p is unrolled up its face (vUnroll.x): at a
+          // distance a near-vertical face is drawn with one row of long
           // triangles, and a pattern laid by x, z was smeared down it in
-          // straight streaks that read as rain.
-          float bigW = 0.0;
-          // Height up a big wave, 0 in its trough and 1 at its crest.
-          float relH = 0.5;
+          // straight streaks that read as rain. A lip carries the values the
+          // sea has where it joins it (breaker.js) and hands them over to its
+          // own as it leaves the sea.
+          vec2 p = surfP;
           #ifndef LIP_SURFACE
-          p -= vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK) * vUnroll.x;
-          bigW = vUnroll.y;
-          relH = (vWorld.y + vUnroll.z) / max(0.5, 2.0 * vUnroll.z);
+          p = vWorld.xz - vec2(uPeakKx, uPeakKz) / max(1e-6, uPeakK) * vUnroll.x;
           #endif
+          float bigW = vUnroll.y;
+          // Height up a big wave, 0 in its trough and 1 at its crest.
+          float relH = (vWorld.y + vUnroll.z) / max(0.5, 2.0 * vUnroll.z);
           // The trough's old foam is drawn up a big wave's face toward its
           // crest: rafts tens of metres across with thin lace between them,
           // rising with the water. Most on a stormy sea.
           float faceDens = 0.0;
-          #ifndef LIP_SURFACE
           if (bigW > 0.01) {
             float onFrontF = smoothstep(-0.3, 0.2, vFacePhase) * (1.0 - smoothstep(2.2, 2.9, vFacePhase));
             float raft = fbm2(p * 0.04 + vec2(7.3, 1.9));
             float sea = mix(0.3, 1.0, smoothstep(0.3, 1.25, uFoamAmount));
             faceDens = bigW * onFrontF * (0.12 + 0.55 * smoothstep(0.35, 0.8, raft)) * sea;
           }
-          #endif
           float crest = clamp(vCrest, 0.0, 1.0);
           // Only strong horizontal compression reads as a whitecap; a big
           // swell squeezes every crest a little without breaking it.
@@ -1210,20 +1220,19 @@ export class Ocean {
           // water drawn up into the curl: no whitecaps or old foam on it.
           foam *= 1.0 - 0.35 * vTube.y;
           aeration *= 1.0 - 0.3 * vTube.y;
-          foam = max(foam, faceDens * (1.0 - 0.3 * vTube.y));
-          vec2 wake = vDistance < 120.0 && vLip.x < 0.5 ? simFoamAt(vWorld.xz) : vec2(0.0);
+          foam = max(foam, faceDens * (1.0 - 0.3 * vTube.y) * (1.0 - vLip.x));
+          vec2 wake = vDistance < 120.0 && vLip.x < 0.99 ? simFoamAt(vWorld.xz) * (1.0 - smoothstep(0.2, 0.8, vLip.x)) : vec2(0.0);
           // The roller and the splash-up are fresh whitewater: a churning
           // heap of foam clots, lumpy at the scale of metres.
-          float rollerWW = 0.0;
-          #ifndef LIP_SURFACE
-          rollerWW = clamp(vRoller.x * 1.25 + vRoller.z, 0.0, 1.4);
           // The white top of a big, steep wave, standing well above the sea's
           // usual crests, is spilling: whitewater tumbling down the face, a
           // churning heap lit by its lumps with a ragged toe, not a flat
           // white cap. (Not inside a curl: the face drawn up into a pitching
           // lip is green.)
           float spillTop = smoothstep(0.74, 0.95, relH);
-          rollerWW = max(rollerWW, crestCap * bigW * spillTop * 0.8 * (1.0 - 0.75 * vTube.y));
+          float rollerWW = crestCap * bigW * spillTop * 0.8 * (1.0 - 0.75 * vTube.y) * (1.0 - vLip.x);
+          #ifndef LIP_SURFACE
+          rollerWW = max(rollerWW, clamp(vRoller.x * 1.25 + vRoller.z, 0.0, 1.4));
           // Simulated foam: fresh whitewater dropped behind a bore is a
           // churned heap too; the residual sheet is torn into patches and
           // lace by the foam pattern below.
@@ -1242,7 +1251,7 @@ export class Ocean {
           // A lip that has landed is torn into whitewater: a churned,
           // lumpy heap lit by its shape, as the roller is, never a flat
           // white sheet.
-          rollerWW = clamp(vLip.z * vLip.x * 1.3 - 0.4, 0.0, 1.1);
+          rollerWW = max(rollerWW, clamp(vLip.z * vLip.x * 1.3 - 0.4, 0.0, 1.1) * vRoller.y);
           #endif
           if (rollerWW > 0.0) {
             wake.y = max(wake.y, rollerWW);
@@ -1262,8 +1271,8 @@ export class Ocean {
             : mix(foamPatternF(p, foamDensity, vDistance, footP), foamPatternF(lipFP, foamDensity, vDistance, lipFoot), vLip.x);
           #else
           vec2 fp = foamPattern(p, foamDensity, vDistance);
-          aeration = max(aeration, fp.x * 0.3 * bigW);
           #endif
+          aeration = max(aeration, fp.x * 0.3 * bigW * (1.0 - vLip.x));
           float foamCover = fp.x;
           float foamTex = fp.y;
           // Fresh whitewater is not a sheet: it is a heap of churned clots
@@ -1383,7 +1392,7 @@ export class Ocean {
             // light through the thin curtain is added below, scaled by how
             // thin it is, so the sheet is not twice as bright as the face it
             // is thrown from.
-            sss *= 0.5;
+            sss *= mix(1.0, 0.5, vLip.x);
             #endif
             // In milky water the light coming through a crest is the same
             // pale green as the body, only brighter, never a neon teal.
@@ -1453,16 +1462,19 @@ export class Ocean {
             float inTrough = 1.0 - smoothstep(-0.55, 0.35, vCrest);
             float blocked = lowRefl * inTrough * uTroughShade * (1.0 - foamCover);
             vec3 nextFace = milk * 0.62 * ambient * uSeaLook.y;
-            #ifdef LIP_SURFACE
-            // Where the curl faces down it mirrors the sea under it.
-            sky = mix(sky, nextFace, smoothstep(0.08, -0.2, refl.y));
+            // Where the water faces down it mirrors the sea under it: a
+            // curl, and the top of a tube's wall, which turns into it.
+            float facesDown = 1.0;
+            #ifndef LIP_SURFACE
+            facesDown = smoothstep(0.35, 0.0, n.y);
             #endif
+            sky = mix(sky, nextFace, smoothstep(0.08, -0.2, refl.y) * facesDown);
             sky = mix(sky, nextFace, blocked);
             // The inside of a curl mirrors the face across the tube, not
             // the sky, and sees little of the sky itself.
             if (vLip.x > 0.0 && vLip.w < 0.0) {
               sky = mix(sky, nextFace * 0.7, 0.8 * vLip.x);
-              body *= 0.75;
+              body *= mix(1.0, 0.75, vLip.x);
             }
 
             // ...and what the face mirrors there is the curl's dark green
@@ -1539,7 +1551,7 @@ export class Ocean {
               // On a torn-up lip the whitewater is dragged down the sheet:
               // grey runnels between brighter ridges, drawn out along it.
               float stk = fbm2(vec2(lipFP.x * 0.22, lipFP.y * 0.25) + 2.7);
-              big = mix(big, stk, 0.7);
+              big = mix(big, stk, 0.7 * vLip.x);
               #endif
               float rShade = (0.5 + 0.38 * skyF + 0.3 * sunF) * (0.82 + 0.36 * big);
               foamLit *= mix(1.0, rShade, min(1.0, rollerWW));
