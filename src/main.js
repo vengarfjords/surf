@@ -358,6 +358,59 @@ async function boot() {
     }
   }
 
+  // Spray off pitching lips and the splash-up where they land.
+  let lipSprayAccumulator = 0;
+  function emitLipSpray(dt, underwater) {
+    if (!TUNING.water.surfSpray || underwater > 0.9 || !ocean.lips.enabled) return;
+    const rate = TUNING.water.lipSprayRate ?? 40;
+    lipSprayAccumulator = Math.min(lipSprayAccumulator + dt, 0.2);
+    const period = 1 / Math.max(1, rate);
+    let emitted = 0;
+    while (lipSprayAccumulator >= period && emitted < 6) {
+      lipSprayAccumulator -= period;
+      const tip = ocean.lips.randomLip();
+      if (!tip) break;
+      effects.lipSpray(tip);
+      emitted++;
+    }
+  }
+
+  // Spray and mist torn off the top of the whitewater rollers in view: a
+  // broken wave smokes along its whole length, not only where a lip lands.
+  let rollerSprayAccumulator = 0;
+  const rollerSpraySample = {};
+  const rollerSprayForward = new THREE.Vector3();
+  function emitRollerSpray(dt, underwater) {
+    if (!TUNING.water.surfSpray || underwater > 0.9 || TUNING.water.roller === false) return;
+    const rate = TUNING.water.rollerSprayRate ?? 24;
+    if (rate <= 0) return;
+    camera.getWorldDirection(rollerSprayForward);
+    const fxz = Math.hypot(rollerSprayForward.x, rollerSprayForward.z) || 1;
+    const fx = rollerSprayForward.x / fxz;
+    const fz = rollerSprayForward.z / fxz;
+    rollerSprayAccumulator = Math.min(rollerSprayAccumulator + dt, 0.2);
+    const period = 1 / rate;
+    let emitted = 0;
+    const peak = ocean.water.peak;
+    while (rollerSprayAccumulator >= period && emitted < 5) {
+      rollerSprayAccumulator -= period;
+      // A few looks in a cone ahead of the camera for a roller.
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const dist = 8 + Math.random() * Math.random() * 140;
+        const lateral = (Math.random() - 0.5) * dist * 1.4;
+        const x = camera.position.x + fx * dist - fz * lateral;
+        const z = camera.position.z + fz * dist + fx * lateral;
+        const s = ocean.water.sampleSurface(x, z, rollerSpraySample);
+        const cover = s.rollerCover || 0;
+        if (cover > 0.3 && Math.random() < cover) {
+          effects.surfMist(x, s.height + 0.15, z, Math.min(1.2, cover * (0.5 + s.envelope / 4)), peak ? peak.dx : 1, peak ? peak.dz : 0);
+          emitted++;
+          break;
+        }
+      }
+    }
+  }
+
   const surfBubbleSample = {};
   const surfBubbleFieldSample = {};
   const surfBubbleForward = new THREE.Vector3();
@@ -517,6 +570,7 @@ async function boot() {
     // seabed, reef and dolphin stand in front of it, so it goes last. The
     // picture is the same either way.
     ocean.mesh.renderOrder = camera.position.y > camWaterY ? -1 : 1;
+    ocean.lips.mesh.renderOrder = ocean.mesh.renderOrder - 1;
     const waterFade = smoothstep(0, 31, camDepth);
     fogColor.copy(fogShallow).lerp(fogDeep, waterFade);
     fogColor.lerp(fogAbove, 1 - camState.underwater);
@@ -595,6 +649,8 @@ async function boot() {
     }
     const effectsStart = performance.now();
     emitSurfSpray(dt, camState.underwater);
+    emitLipSpray(dt, camState.underwater);
+    emitRollerSpray(dt, camState.underwater);
     emitSurfBubbles(dt, camState.underwater);
     effects.update(dt, camera, fogColor, fogDensity, current);
     effects.updateBodyShed(dt, dolphin);

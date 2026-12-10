@@ -524,6 +524,71 @@ export const TUNING = {
     breakerJet: 0.65,
     breakerLip: 0.12,
     faceSkew: 0.9,
+    // Plunging lips and tubes (water/breaker.js): a curling sheet thrown
+    // from crests that have just become too tall for the water under them.
+    // A crest starts to break at unbroken height / depth = tubeOnset; the
+    // lip takes tubeThrowTime free-fall times (crest to trough) to land,
+    // then collapses. Steep beds (Iribarren number from tubePlungeLow to
+    // tubePlungeHigh) throw a full tube, gentle ones a short spilling roll.
+    // tubeSize scales the curl, tubeThickness is the sheet's thickness at
+    // its root as a fraction of the wave height, tubeLand how far down the
+    // face (0 crest, 1 trough) the lip lands, and waves under
+    // tubeMinHeight metres throw no lip.
+    tubes: true,
+    tubeOnset: 0.62,
+    tubeThrowTime: 1.0,
+    tubePlungeLow: 0.25,
+    tubePlungeHigh: 0.6,
+    tubeSize: 1.0,
+    tubeThickness: 0.11,
+    tubeLand: 0.6,
+    // How far down the face (as a fraction of its height) the tube's back
+    // wall, the face stood up under the lip, leans out into the face again.
+    tubeJoin: 0.95,
+    tubeMinHeight: 2.5,
+    lipSprayRate: 40,
+    // Whitewater roller on the front of every broken wave (a turbulent bore
+    // of foam riding down its face), rollerSize times the wave height thick
+    // at most, and the splash-up a landing lip throws, splashSize times the
+    // height. Both shrink with the broken wave as it runs into shallower
+    // water and loses energy.
+    roller: true,
+    rollerSize: 0.45,
+    splashSize: 0.45,
+    // Whitewater foam simulated around the camera (foamsim.js): made where
+    // rollers and splash-ups are (foamSource), carried with the bore and
+    // the surface drift (foamDrift m/s down the wind, foamEddies m/s of
+    // swirl), its dense fresh foam lasting foamFreshLife seconds and the
+    // thin sheet it leaves foamResidualLife seconds.
+    foamSim: true,
+    foamSource: 0.45,
+    foamDrift: 0.6,
+    foamEddies: 0.9,
+    foamFreshLife: 3,
+    foamResidualLife: 45,
+    // Surface detail (detail.js). Wind chop drawn as real geometry: the
+    // short end of the wind sea (about 7 to 24 m in the storm) with rms slope
+    // chopSlope and crest sharpening chopSharpness, out to chopReach metres
+    // from the camera. Gusts: patches of stronger and weaker wind that
+    // roughen and smooth the sea in turn (gustAmount). Churn: the boils and
+    // lumps of broken water, churnSize times the wave height high, at most
+    // churnMax metres, in the roller and over the back of the bore.
+    // Whitewater with volume (whitewater.js): foam clots standing out of
+    // the rollers and fresh foam, and spray thrown up off them.
+    whitewater: true,
+    whitewaterCount: 14000,
+    whitewaterSize: 1,
+    tubeCrash: true,
+    tubeCrashSize: 1,
+    surfaceChop: true,
+    chopSlope: 0.15,
+    chopSharpness: 0.3,
+    chopReach: 220,
+    gusts: true,
+    gustAmount: 0.55,
+    churn: true,
+    churnSize: 0.05,
+    churnMax: 0.6,
     aerationAmount: 0.85,
     foamPersistence: 0.6,
     // Local nonlinear shallow-water solver over the surf bank. The domain is
@@ -872,6 +937,34 @@ export const TUNE_CONTROLS = [
   { path: "water.breakerLip", label: "breaker lip", min: 0, max: 0.4, step: 0.01 },
   { path: "water.faceSkew", label: "face steepening", min: 0, max: 0.95, step: 0.01 },
   { path: "water.breakerJet", label: "breaker jet", min: 0, max: 2, step: 0.05 },
+  { path: "water.tubes", label: "tubes (curling lips)", type: "toggle" },
+  { path: "water.tubeOnset", label: "tube onset H/h", min: 0.4, max: 1.2, step: 0.01 },
+  { path: "water.tubeThrowTime", label: "lip throw time", min: 0.4, max: 3, step: 0.05 },
+  { path: "water.tubeSize", label: "tube size", min: 0.3, max: 1.6, step: 0.01 },
+  { path: "water.tubeThickness", label: "lip thickness", min: 0.03, max: 0.3, step: 0.005 },
+  { path: "water.tubeLand", label: "lip lands down the face", min: 0.3, max: 1, step: 0.01 },
+  { path: "water.tubeJoin", label: "tube wall joins the face", min: 0.4, max: 1, step: 0.01 },
+  { path: "water.roller", label: "whitewater roller", type: "toggle" },
+  { path: "water.rollerSize", label: "roller thickness (x H)", min: 0, max: 0.8, step: 0.01 },
+  { path: "water.splashSize", label: "splash-up height (x H)", min: 0, max: 1.2, step: 0.01 },
+  { path: "water.whitewater", label: "whitewater clots and spray", type: "toggle" },
+  { path: "water.whitewaterCount", label: "whitewater particles", min: 0, max: 14000, step: 500 },
+  { path: "water.whitewaterSize", label: "whitewater clot size", min: 0.3, max: 2.5, step: 0.05 },
+  { path: "water.tubeCrash", label: "lip crash whitewater", type: "toggle" },
+  { path: "water.tubeCrashSize", label: "lip crash size", min: 0.3, max: 2.5, step: 0.05 },
+  { path: "water.surfaceChop", label: "wind chop (geometry)", type: "toggle" },
+  { path: "water.chopSlope", label: "chop steepness", min: 0, max: 0.3, step: 0.005 },
+  { path: "water.gusts", label: "wind gust patches", type: "toggle" },
+  { path: "water.gustAmount", label: "gust strength", min: 0, max: 1, step: 0.01 },
+  { path: "water.churn", label: "churned broken water", type: "toggle" },
+  { path: "water.churnSize", label: "churn height (x H)", min: 0, max: 0.2, step: 0.005 },
+  { path: "water.foamSim", label: "simulated whitewater foam", type: "toggle" },
+  { path: "water.foamSource", label: "foam made per second", min: 0, max: 4, step: 0.05 },
+  { path: "water.foamFreshLife", label: "fresh foam life (s)", min: 0.5, max: 15, step: 0.5 },
+  { path: "water.foamResidualLife", label: "spent foam life (s)", min: 5, max: 180, step: 5 },
+  { path: "water.foamEddies", label: "foam eddies (m/s)", min: 0, max: 3, step: 0.05 },
+  { path: "water.tubePlungeLow", label: "plunging from (Iribarren)", min: 0, max: 1, step: 0.01 },
+  { path: "water.lipSprayRate", label: "lip spray rate", min: 0, max: 120, step: 1 },
   { path: "water.aerationAmount", label: "aeration", min: 0, max: 1, step: 0.01 },
   { path: "water.foamPersistence", label: "foam persistence", min: 0, max: 1, step: 0.01 },
   { path: "water.solverEnabled", label: "surf-zone solver", type: "toggle" },

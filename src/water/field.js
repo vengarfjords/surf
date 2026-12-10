@@ -2,6 +2,7 @@ import { TUNING } from "../config.js";
 import { clamp, seabedHeight, smoothstep } from "../utils.js";
 import { applyPreset, buildSpectrum } from "./spectrum.js";
 import { bakePhaseDelay } from "./bathymetry.js";
+import { SurfaceDetail, churnWeight } from "./detail.js";
 
 const G = 9.81;
 const RHO = 1025;
@@ -69,6 +70,76 @@ function sinCosInto(x, sinOut, cosOut, i) {
  * (t = pi/2 + asin s) reads 0, the trough reads +-pi, and the short front
  * face spans 0..pi. Mirrored in the vertex shader.
  */
+/** Along-crest strength of breaking, about 0.45..1.55 (mirrored in GLSL). */
+export function rollerVariation(lat, time) {
+  return 1 + 0.32 * Math.sin(lat * 0.021 + time * 0.03 + 0.6) + 0.22 * Math.sin(lat * 0.057 - time * 0.05 + 2.1);
+}
+
+/**
+ * The whitewater roller on a broken wave's front face, and the splash-up a
+ * plunging lip throws when it lands. Mirrored by rollerAt in shaders.js.
+ *
+ * Once a wave has broken (its unbroken height passed tubeOnset of the depth)
+ * it travels on as a bore: a turbulent, aerated roller of foam riding down
+ * its front face, losing energy as it goes. The roller's cross-section
+ * scales with the square of the wave height (Svendsen's 0.9 H^2 for a fully
+ * developed bore), so as the broken wave shrinks in shallower water so does
+ * the roller; here its thickness is rollerSize * H over the upper front face
+ * (facePhase -0.3 to 1.3), thickest just ahead of the crest.
+ *
+ * gate (0..1) holds the roller back under a lip that is still in the air:
+ * the wave has broken but nothing has landed yet. splash (0..1) is the
+ * splash-up just in front of where a lip lands. Both come from the breaker
+ * columns (breaker.js). lat is the position along the crest, for the lumps.
+ */
+export function rollerAt(A, phi, rUnbroken, skewS, kLocal, gate, splash, lat, time, out) {
+  const cfg = TUNING.water;
+  out.h = 0;
+  out.dhds = 0;
+  out.cover = 0;
+  out.splash = 0;
+  out.churn = 0;
+  if (cfg.roller === false) return out;
+  const H = 2 * A;
+  // Breaking is uneven along a crest: some stretches go early and heavy,
+  // others late and thin (rollerVariation).
+  const vary = rollerVariation(lat, time);
+  const onset = (cfg.tubeOnset ?? 0.62) - 0.09 * (vary - 1);
+  const beta = smoothstep(onset, onset + 0.2, rUnbroken) * smoothstep(0.8, 2.5, H);
+  out.churn = churnWeight(beta, gate, phi, splash);
+  if (!(beta > 0) && !(splash > 0)) return out;
+  // Face phase per metre along the travel direction (skewPhase stretches
+  // the front and squeezes the back).
+  const as = Math.asin(Math.min(0.95, skewS));
+  const dphids = phi >= 0 ? (kLocal * Math.PI) / (Math.PI - 2 * as) : (kLocal * Math.PI) / (Math.PI + 2 * as);
+  const u = (phi + 0.3) / 1.6;
+  if (beta > 0 && u > 0 && u < 1) {
+    const sn = Math.sin(Math.PI * u);
+    const prof = sn * sn * (1 - 0.5 * u);
+    const dprof = 2 * sn * Math.cos(Math.PI * u) * Math.PI * (1 - 0.5 * u) - 0.5 * sn * sn;
+    // Churning lumps, carried with the wave and rolling down its face.
+    const lump =
+      1 + 0.28 * Math.sin(lat * 0.37 + phi * 2.3 - time * 1.9) * Math.sin(lat * 0.21 - phi * 3.1 + time * 1.1 + 1.7);
+    const t = (cfg.rollerSize ?? 0.45) * H * beta * gate * vary;
+    out.h = t * prof * lump;
+    out.dhds = ((t * dprof * lump) / 1.6) * dphids;
+    out.cover = beta * gate * smoothstep(0, 0.12, u) * (1 - smoothstep(0.82, 1, u));
+  }
+  if (splash > 0) {
+    // Just in front of the landing point, about 0.6 of the way down the face.
+    const v = (phi - 1.95) / 0.5;
+    if (Math.abs(v) < 3) {
+      const e = Math.exp(-v * v);
+      // (The lip it comes from has broken already: no beta here.)
+      const sh = (cfg.splashSize ?? 0.45) * H * splash;
+      out.h += sh * e;
+      out.dhds += ((sh * e * -2 * v) / 0.5) * dphids;
+      out.splash = splash * smoothstep(0.1, 0.5, e);
+    }
+  }
+  return out;
+}
+
 export function skewPhase(fp, s) {
   if (!(s > 0)) return fp;
   const a = Math.asin(s);
@@ -151,6 +222,8 @@ export class WaveField {
     this.peakPhase = peak ? peak.phase0 : 0;
     this.peakDirX = peak ? peak.dx : 1;
     this.peakDirZ = peak ? peak.dz : 0;
+    if (!this.detail) this.detail = new SurfaceDetail();
+    this.detail.rebuild(cfg, this.peakDirX, this.peakDirZ, stats.peakPhaseSpeed);
     this.bakeDelay();
     this.setTime(this.time);
   }
@@ -273,6 +346,7 @@ export class WaveField {
       this.phase[i] = this.phase0[i] - this.omega[i] * t;
     }
     this.peakPhaseNow = this.peakIndex >= 0 ? this.phase[this.peakIndex] : 0;
+    if (this.detail) this.detail.setTime(t);
     // Mega wave train: crest 0 sits at megaSpeed * t along the travel
     // direction from the surf-zone origin. Kept as (position mod L, crest
     // index) so the GPU sees small, precise numbers at any sim time.
@@ -533,6 +607,16 @@ export class WaveField {
       dDxdz -= ha * kxL * kzL * s;
     }
 
+    // Wind chop on top (detail.js). Evaluated at the parameter point; its
+    // own small horizontal shift is left out of the inversion.
+    const chop = this.detail.chopAt(px, pz, _chop);
+    h += chop.h;
+    dhdx += chop.dhdx;
+    dhdz += chop.dhdz;
+    dDxdx += chop.dxdx;
+    dDzdz += chop.dzdz;
+    dDxdz += chop.dxdz;
+
     // Forward-pitched face. A shoaling wave pitches forward long before it
     // breaks: the face shortens and stands up while the back stretches out.
     // From the same single-wave reading (A, t) as the breaking logic below
@@ -580,6 +664,38 @@ export class WaveField {
       const dLip = lipAmp * 2 * lipSin * Math.cos(lipPhase);
       dhdx += dLip * peakKxL;
       dhdz += dLip * peakKzL;
+    }
+
+    // The whitewater roller and the splash-up (rollerAt above).
+    let roller = null;
+    let churnH = 0;
+    if (this.peak && TUNING.water.roller !== false && stateP.breakMask > 0.001) {
+      const C = (swellSx * this.peak.dx + swellSz * this.peak.dz) / kLocalPeak;
+      const A = Math.hypot(swellH, C);
+      const rUnbroken = (2 * A * (stateP.shoalRaw / Math.max(1e-3, shoal))) / Math.max(0.3, stateP.depth);
+      const phi = skewPhase(Math.atan2(-C, swellH), skewS);
+      const g = _gate;
+      g.gate = 1;
+      g.splash = 0;
+      if (this.rollerGate) this.rollerGate(x, z, g);
+      const lat = -x * this.peakDirZ + z * this.peakDirX;
+      roller = rollerAt(A, phi, rUnbroken, skewS, kLocalPeak, g.gate, g.splash, lat, this.time, _roller);
+      if (roller.h !== 0) {
+        h += roller.h;
+        dhdx += roller.dhds * this.peakDirX;
+        dhdz += roller.dhds * this.peakDirZ;
+      }
+      // Broken water heaves in boils and lumps (detail.js churn), and the
+      // roller's own heap is lumpy with the same pattern.
+      const d = this.detail;
+      if (d.churnOn && (roller.churn > 0.001 || roller.h > 0)) {
+        const cn = d.churnAt(x, z, _churn);
+        const ca = Math.min(d.churnSize * 2 * A, d.churnMax) * roller.churn + Math.min(0.12 * roller.h, 0.6);
+        churnH = ca * cn.n;
+        h += churnH;
+        dhdx += ca * cn.dx;
+        dhdz += ca * cn.dz;
+      }
     }
 
     const crest = 0.5 + 0.5 * Math.sin(peakArg);
@@ -698,8 +814,18 @@ export class WaveField {
     out.breaking = breaking;
     out.facePhase = facePhase;
     out.envelope = envelope;
-    out.aeration = clamp(aeration, 0, 0.85);
-    out.turbulence = Math.max(breaking, breakMask * 0.15) * (0.5 + 0.5 * noise);
+    const rollerCover = roller ? Math.max(roller.cover, roller.splash) : 0;
+    out.rollerH = roller ? roller.h : 0;
+    out.rollerCover = rollerCover;
+    out.churnH = churnH;
+    out.churn = roller ? roller.churn : 0;
+    out.chopH = chop.h;
+    out.chopVX = chop.vx;
+    out.chopVY = chop.vy;
+    out.chopVZ = chop.vz;
+    // The roller is foam: about two thirds air at its top.
+    out.aeration = clamp(Math.max(aeration, rollerCover * 0.7), 0, 0.85);
+    out.turbulence = Math.max(breaking, rollerCover, out.churn, breakMask * 0.15) * (0.5 + 0.5 * noise);
     out.phaseSpeed = phaseSpeed;
     out.megaH = megaH;
     out.megaDs = megaDs;
@@ -876,6 +1002,31 @@ export class WaveField {
       vy += jet * 0.08 * Math.sin(surf.peakArg);
     }
 
+    // The roller rides down the front of the bore: its foam moves forward
+    // with the wave, about at its phase speed, through its own thickness.
+    // Its height counts in the hydrostatic depth (rho g (eta - y)); the
+    // dynamic term must carry it too so only the wave's decay is dynamic.
+    if (surf.rollerH > 0) {
+      pressure += RHO * G * surf.rollerH;
+      const inRoller = surf.rollerCover * Math.exp(depthBelowSurface / Math.max(0.5, surf.rollerH));
+      const u = surf.phaseSpeed * 0.8 * inRoller;
+      vx += this.peakDirX * u;
+      vz += this.peakDirZ * u;
+    }
+
+    // The chop's orbital flow, decaying over about a chop wavelength below
+    // the surface; its height counts in the hydrostatic depth and the
+    // dynamic term carries only its decay (as the swell's does).
+    if (surf.chopH !== 0) {
+      const e = Math.exp(this.detail.kMean * depthBelowSurface);
+      vx += surf.chopVX * e;
+      vy += surf.chopVY * e;
+      vz += surf.chopVZ * e;
+      pressure += RHO * G * surf.chopH * e;
+    }
+    // Churned lumps are heaps of aerated water, hydrostatic within them.
+    if (surf.churnH !== 0) pressure += RHO * G * surf.churnH;
+
     out.height = h;
     out.nx = surf.nx;
     out.ny = surf.ny;
@@ -974,6 +1125,10 @@ const _batch = {};
 const _depth = {};
 const _depthP = {};
 const _megaFd = {};
+const _gate = { gate: 1, splash: 0 };
+const _roller = {};
+const _chop = {};
+const _churn = {};
 const _height = {};
 
 export { G as GRAVITY, RHO as WATER_DENSITY };
